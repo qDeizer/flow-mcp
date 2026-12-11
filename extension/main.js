@@ -300,6 +300,8 @@
       const mSignVid = src.match(/_\.([\w$]+)=function\(a,b\)\{if\(!_\.[\w$]+\(a,b\)\)return b;a=_\.[\w$]+\(a,b\);return _\.[\w$]+\(_\.[\w$]+\(\{url:a,options:"s0"\}\)\)\}/);
       const mElemRef = src.match(/_\.([\w$]+)=class\{constructor\(a\)\{this\.[\w$]+=a\}\};_\.\1\.[\w$]+=function\(\)\{return [\w$]+\(/);
       const mProvKeys = src.match(/"flow-project-shell"[\s\S]{0,1000}?\{([\w$]+):_\.[\w$]+,([\w$]+):!0\}/);
+      const mQcGet = src.match(/_\.([\w$]+)=function\(a,b\)\{b=_\.[\w$]+\(a,\{queryKey:b\}\);var c;return\(c=a\.queryCache\.get\(b\.queryHash\)\)==null\?void 0:c\.state\.data\}/);
+      const mQcSet = src.match(/_\.([\w$]+)=function\(a,b,c,d\)\{b=_\.[\w$]+\(a,\{queryKey:b\}\);[\s\S]{0,140}?a\.queryCache\.build\(a,b\)\.setData\(c/);
 
       st.core = {
         tilesSvc: mTiles && typeof ns[mTiles[1]] === 'function' ? ns[mTiles[1]] : null,
@@ -333,6 +335,8 @@
         elementRefCls: mElemRef && typeof ns[mElemRef[1]] === 'function' ? ns[mElemRef[1]] : null,
         provideKey: mProvKeys ? mProvKeys[1] : null,
         useValueKey: mProvKeys ? mProvKeys[2] : null,
+        qcGet: mQcGet && typeof ns[mQcGet[1]] === 'function' ? ns[mQcGet[1]] : null,
+        qcSet: mQcSet && typeof ns[mQcSet[1]] === 'function' ? ns[mQcSet[1]] : null,
       };
       deep.newId = st.core.newId;
 
@@ -793,10 +797,16 @@
     return pid;
   }
 
+  function findQueryClient(svc) {
+    if (!svc || typeof svc !== 'object') return null;
+    return Object.values(svc).find((v) => v && typeof v === 'object' && v.queryCache && typeof v.queryCache.get === 'function' && typeof v.queryCache.build === 'function') || null;
+  }
+
   /** Wait until QN's prerequisite queries (profile tier, model config, user settings) are ready. */
   async function ensureGenReady(st, QN) {
     const env = envInjector();
     const ns = findNamespace();
+    const C = st.core || {};
     try {
       if (st.profileClass) {
         const p = env.get(st.profileClass);
@@ -806,24 +816,24 @@
       }
     } catch {}
     try {
-      if (st.core.modelConfigSvc) {
-        const mc = env.get(st.core.modelConfigSvc);
+      if (C.modelConfigSvc) {
+        const mc = env.get(C.modelConfigSvc);
         if (mc && typeof mc.Ey === 'function') await mc.Ey();
       }
     } catch {}
     try {
-      if (st.core.userSettingsSvc) {
-        const us = env.get(st.core.userSettingsSvc);
-        const qc = us && Object.values(us).find((v) => v && typeof v === 'object' && typeof v.getQueryData === 'function' && typeof v.setQueryData === 'function');
+      if (C.userSettingsSvc && C.qcGet && C.qcSet) {
+        const us = env.get(C.userSettingsSvc);
+        const qc = findQueryClient(us);
         const wrapQ = st.applets && st.applets.wrapQuery;
         if (us && qc && wrapQ && typeof us.Bc === 'function') {
           const orig = ns[wrapQ];
           ns[wrapQ] = (f) => f;
           let opts;
           try { opts = us.Bc()(); } finally { ns[wrapQ] = orig; }
-          if (opts && opts.queryKey && !qc.getQueryData(opts.queryKey) && typeof opts.queryFn === 'function') {
+          if (opts && opts.queryKey && !C.qcGet(qc, opts.queryKey) && typeof opts.queryFn === 'function') {
             const val = await opts.queryFn();
-            if (val !== undefined) qc.setQueryData(opts.queryKey, val);
+            if (val !== undefined) C.qcSet(qc, opts.queryKey, val);
           }
         }
       }
@@ -846,13 +856,13 @@
     const C = st.core;
     if (!C || !C.tilesSvc || !C.tilesQuery) throw new Error('DEEP_UNAVAILABLE: proje karo servisi imzası bulunamadı');
     const QN = await service(C.tilesSvc, 'proje karo servisi');
-    const qc = Object.values(QN).find((v) => v && typeof v === 'object' && typeof v.getQueryData === 'function' && typeof v.setQueryData === 'function');
+    const qc = findQueryClient(QN);
     const qk = QN.queryKey(projectId);
-    let data = !forceRefresh && qc ? qc.getQueryData(qk) : undefined;
+    let data = !forceRefresh && qc && C.qcGet ? C.qcGet(qc, qk) : undefined;
     if (!data) {
       const opts = C.tilesQuery(QN, () => projectId);
       data = await opts.queryFn();
-      if (qc && data) qc.setQueryData(qk, data);
+      if (qc && C.qcSet && data) C.qcSet(qc, qk, data);
     }
     const tiles = (data && Object.values(data).find((v) => Array.isArray(v) && (!v.length || (v[0] && typeof v[0].id === 'string')))) || [];
     const map = new Map();
@@ -1406,7 +1416,7 @@
     if (!st.ok || !C || !C.tilesSvc || !C.tilesMethod || !K) {
       throw new Error('DEEP_UNAVAILABLE: ' + (st.reason || 'kütüphane imzaları bulunamadı'));
     }
-    const { QN, map } = await ensureProjectTiles(projectId, action === 'list');
+    const { QN, map } = await ensureProjectTiles(projectId, true);
     const kf = st.kindFns || {};
     const kindOf = (t) => {
       try {
@@ -1577,8 +1587,8 @@
       const t = findTile(args.id);
       if (!t || !t.primaryMediaId) throw new Error('NOT_FOUND: medya ' + args.id);
       const nk = await service(C.projectMetaSvc, 'proje meta servisi');
-      const qc = Object.values(nk).find((v) => v && typeof v === 'object' && typeof v.getQueryData === 'function' && typeof v.setQueryData === 'function');
-      if (qc && C.projectMetaKey && !qc.getQueryData(C.projectMetaKey(projectId))) {
+      const qc = findQueryClient(nk);
+      if (qc && C.qcGet && C.qcSet && C.projectMetaKey && !C.qcGet(qc, C.projectMetaKey(projectId))) {
         const ns = findNamespace();
         const wrapQ = st.applets && st.applets.wrapQuery;
         if (wrapQ && typeof nk.Bc === 'function') {
@@ -1588,7 +1598,7 @@
           try { opts = nk.Bc(() => projectId)(); } finally { ns[wrapQ] = orig; }
           if (opts && opts.queryFn) {
             const pdata = await opts.queryFn();
-            qc.setQueryData(C.projectMetaKey(projectId), pdata);
+            C.qcSet(qc, C.projectMetaKey(projectId), pdata);
           }
         }
       }
@@ -1713,7 +1723,7 @@
       injector: INJ.via || null,
       injectName: st.injectName || null,
       modules: { loader: !!M.loader, projects: !!M.projects, project: !!M.project, shellComp: !!M.shellComp, loaded: [...deep.loadedMods] },
-      core: { tilesSvc: !!C.tilesSvc, tilesMethod: !!C.tilesMethod, tilesQuery: !!C.tilesQuery, mediaSvc: !!C.mediaSvc, urlSigner: !!C.urlSigner, projectMetaSvc: !!C.projectMetaSvc, imageSvc: !!C.imageSvc, newId: !!C.newId, toPrompt: !!C.toPrompt, toAspectRatio: !!C.toAspectRatio },
+      core: { tilesSvc: !!C.tilesSvc, tilesMethod: !!C.tilesMethod, tilesQuery: !!C.tilesQuery, qcGet: !!C.qcGet, qcSet: !!C.qcSet, mediaSvc: !!C.mediaSvc, urlSigner: !!C.urlSigner, projectMetaSvc: !!C.projectMetaSvc, imageSvc: !!C.imageSvc, newId: !!C.newId, toPrompt: !!C.toPrompt, toAspectRatio: !!C.toAspectRatio },
       generation: { promptKey: !!G.promptKey, collKey: !!G.collKey, zpKey: !!G.zpKey, pnKey: !!G.pnKey, wfKey: !!G.wfKey, thinkKey: !!G.thinkKey, lastFrameKey: !!G.lastFrameKey, extDurKey: !!G.extDurKey, expKeys: !!(G.expFlagKey && G.expSettingsKey && G.expMediaKey) },
       upload: { hidden: !!U.hidden, image: !!U.image, video: !!U.video },
       media: { status: !!C.mediaStatus, failed: !!C.mediaFailed, err: !!C.mediaErr, rawUrl: !!C.mediaRawUrl, signDownload: !!C.signDownload },
