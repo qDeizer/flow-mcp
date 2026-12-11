@@ -163,6 +163,23 @@
       st.kindFns = { scene: kindFn('scene'), character: kindFn('character') };
       if (sc && so) st.scene = { workflows: sc[1], coll: sc[2], newId: so[1], at: so[2] };
       if (as) st.addScene = { scene: as[1], workflows: as[2] };
+      const up = src.match(/([\w$]+)=function\(a\)\{return _\.zs\(\(\)=>\(\{mutationKey:\["UPSAMPLE_IMAGE"\]/);
+      if (up) {
+        const pm = src.match(new RegExp('this\\.([\\w$]+)=' + up[1].replace(/\$/g, '\\$') + '\\(this\\.[\\w$]+\\)'));
+        if (pm) {
+          const k = src.lastIndexOf('=class{constructor(){', pm.index);
+          const cm = src.slice(Math.max(0, k - 16), k).match(/_\.([\w$]+)$/);
+          if (cm && typeof ns[cm[1]] === 'function') st.upscale = { cls: ns[cm[1]], prop: pm[1] };
+        }
+      }
+      const tr = src.match(/c=_\.[\w$]+\(a,b\.mediaId\);var d=c\.[\w$]+;b\.([\w$]+)!==void 0&&\(d=b\.\1===null\?void 0:b\.\1\);var e=c\.[\w$]+;b\.([\w$]+)!==void 0/);
+      if (tr) st.trim = { start: tr[1], end: tr[2] };
+      const th = src.match(/a\.([\w$]+)\.mutate\(\{type:"set_project_thumbnail",([\w$]+):\(f=[\w$]+\(b\)\)!=null\?f:"",([\w$]+):!1\}\)/);
+      if (th) st.thumb = { store: th[1], media: th[2], flag: th[3] };
+      const fr = src.match(/\{oa:c\.oa,([\w$]+):c\.\1,([\w$]+):c\.\2,[\w$]+:c\.([\w$]+)\.seed,[\w$]+:c\.([\w$]+)\.seed,([\w$]+):c\.\5,aspectRatio:c\.aspectRatio,fileName:c\.displayName\}/);
+      if (fr) st.frame = { video: fr[1], at: fr[2], a: fr[3], b: fr[4], dims: fr[5] };
+      const cr = src.match(/GN\(a,\{oa:b,workflowId:c\.workflowId,jc:new Date\}\);_\.yN\(a,b,c\);let d=\(yield a\.[\w$]+\.mf\(\{mediaId:c\.([\w$]+),[\w$]+:1,([\w$]+):c\.\2,[\w$]+:c\.([\w$]+)\.seed\}\)\)/);
+      if (cr) st.crop = { media: cr[1], rect: cr[2], id: cr[3] };
       if (en) st.entityMedia = { entity: en[1], slot: en[2], a: en[3], b: en[4] };
       if (dfm && em) st.lib ={ df: dfm[1], id: em[1], sub: em[2], fav: em[3], trash: em[4], at: em[5], mode: em[6], coll: em[7] };
       let base = ns[m1[1]];
@@ -324,6 +341,66 @@
       const wf = new Promise((res, rej) => { done = { res, rej }; });
       const r = await deep.base(H, { type: 'copy_media_into_entity', [E.entity]: ch.id, [E.slot]: Number.isInteger(args.slot) ? args.slot : 0, mediaId, [E.a]: x, [E.b]: y, wf: { resolve: done.res, reject: done.rej } });
       return { result: r && r.type };
+    }
+    if (action === 'upscale') {
+      const U = deep.state.upscale;
+      if (!U) throw new Error('DEEP_UNAVAILABLE: yükseltme imzası bulunamadı');
+      const injKey = Object.keys(H).find((k) => { try { return H[k] && typeof H[k].get === 'function' && H[k].get(H.constructor) === H; } catch { return false; } });
+      const t = findTile(args.id);
+      const mediaId = t ? t.primaryMediaId : args.id;
+      const io = args.resolution === '4k' ? 2 : 1;
+      let r;
+      try {
+        r = await H[injKey].get(U.cls)[U.prop].mf({ mediaId, Io: io, oa: location.pathname.split('/')[2] });
+      } catch (e) {
+        const detail = JSON.stringify(e && (e.status || e.details || e.cause) || '').slice(0, 300);
+        if (/ACCESS_DENIED/.test(detail)) throw new Error(`UPSCALE_DENIED: ${args.resolution || '2k'} yükseltme bu abonelikte kapalı (Flow: MODEL_ACCESS_DENIED).`);
+        throw new Error('UPSCALE: ' + String(e) + ' ' + detail);
+      }
+      let b64 = null;
+      const w = (x, d) => { if (b64 || d > 8 || x == null) return; if (typeof x === 'string') { if (/^(\/9j\/|iVBOR|UklGR)/.test(x)) b64 = x; return; } if (typeof x === 'object') for (const v of Object.values(x)) if (typeof v !== 'function') w(v, d + 1); };
+      w(r, 0);
+      if (!b64) throw new Error('UPSCALE: yanıtta görsel yok');
+      return { mediaId, resolution: args.resolution || '2k', base64: b64 };
+    }
+    if (action === 'trim_video') {
+      const T = deep.state.trim;
+      if (!T) throw new Error('DEEP_UNAVAILABLE: kesme imzası bulunamadı');
+      const t = findTile(args.id);
+      if (!t || !t.primaryMediaId) throw new Error('NOT_FOUND: video ' + args.id);
+      const sub = { type: 'set_video_trim_seconds', mediaId: t.primaryMediaId, [T.start]: args.start == null ? null : Number(args.start), [T.end]: args.end == null ? null : Number(args.end), source: 'media_upload' };
+      const r = await deep.base(H, { type: 'single_tile', [K.id]: t.id, [K.sub]: sub });
+      return { result: r && r.type };
+    }
+    if (action === 'crop') {
+      const C = deep.state.crop;
+      if (!C || !deep.newId) throw new Error('DEEP_UNAVAILABLE: kırpma imzası bulunamadı');
+      const t = findTile(args.id);
+      if (!t || !t.primaryMediaId || !t.workflowId) throw new Error('NOT_FOUND: görsel ' + args.id);
+      const rect = { top: +args.top || 0, left: +args.left || 0, bottom: args.bottom == null ? 1 : +args.bottom, right: args.right == null ? 1 : +args.right };
+      let done; const wf = new Promise((res, rej) => { done = { resolve: res, reject: rej }; });
+      await deep.base(H, { type: 'crop_image', workflowId: t.workflowId, [C.media]: t.primaryMediaId, [C.rect]: rect, [C.id]: await deep.newId(), wf: done });
+      const tile = await Promise.race([wf, new Promise((_, rej) => setTimeout(() => rej(new Error('CROP: zaman aşımı')), 90000))]);
+      const after = H[K.df]().get(t.id);
+      return { result: 'crop_image', item: after ? view(after) : null, newMediaId: (tile && (tile.id || tile.primaryMediaId)) || null };
+    }
+    if (action === 'save_frame') {
+      const F = deep.state.frame;
+      if (!F || !deep.newId) throw new Error('DEEP_UNAVAILABLE: kare imzası bulunamadı');
+      const t = findTile(args.id);
+      if (!t || !t.primaryMediaId) throw new Error('NOT_FOUND: video ' + args.id);
+      let done; const fp = new Promise((res, rej) => { done = { resolve: res, reject: rej }; });
+      await deep.base(H, { type: 'save_video_frame', oa: location.pathname.split('/')[2], [F.video]: t.primaryMediaId, [F.at]: Math.max(0, +args.seconds || 0), [F.a]: await deep.newId(), [F.b]: await deep.newId(), [F.dims]: { width: 1280, height: 720 }, aspectRatio: t.aspectRatio, displayName: String(args.name || (t.displayName || 'kare') + ' @' + (+args.seconds || 0) + 's'), Fp: done });
+      const tile = await Promise.race([fp, new Promise((_, rej) => setTimeout(() => rej(new Error('FRAME: zaman aşımı')), 90000))]);
+      return { result: 'save_video_frame', item: tile ? view(tile) : null };
+    }
+    if (action === 'set_project_cover') {
+      const C = deep.state.thumb;
+      if (!C || !H[C.store]) throw new Error('DEEP_UNAVAILABLE: kapak imzası bulunamadı');
+      const t = findTile(args.id);
+      if (!t || !t.primaryMediaId) throw new Error('NOT_FOUND: medya ' + args.id);
+      const r = await H[C.store].mutate({ type: 'set_project_thumbnail', [C.media]: t.primaryMediaId, [C.flag]: true });
+      return { result: r && r.type ? r.type : 'ok' };
     }
     const resolve = (ref) => map.get(ref) || [...map.values()].find((t) => t.primaryMediaId === ref || String(t.primaryMediaId || '').endsWith(ref));
     const tile = resolve(args.id);

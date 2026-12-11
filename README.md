@@ -57,7 +57,7 @@ Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
 | Araç | Ne yapar | Kredi |
 |---|---|---|
 | `flow_status` | Eklenti, sekmeler, aktif araç, derin katman durumu | – |
-| `flow_library` | Kütüphane: listele (medya/sahne/karakter/koleksiyon), yeniden adlandır, favori, koleksiyona taşı, çöp/geri al, karakter oluştur ve referans ekle, sahne oluştur ve klip ekle, ham depo işlemi (`raw`) | – |
+| `flow_library` | Kütüphane: listele (medya/sahne/karakter/koleksiyon), yeniden adlandır, favori, koleksiyona taşı, çöp/geri al, karakter oluştur ve referans ekle, sahne oluştur ve klip ekle, 2K yükseltme, video kesme, kırpma, kareden görsel, proje kapağı, ham depo işlemi (`raw`) | – |
 | `flow_agent` | Flow'un kendi ajanıyla sohbet; `session_id` ile çok turlu | ajan üretirse ✔ |
 | `flow_reload_extension` | Eklentiyi yeniden yükler, köprülü Flow sekmelerini yeniler (0.2+) | – |
 | `flow_open` | Flow sekmesini bir araç adresine götürür | – |
@@ -152,7 +152,18 @@ MCP zincirinde doğrulananlar:
 
 Ajanın kendi araçları (kamera kontrollü video, uzatma, ses, storyboard vb.) bu yoldan istenebilir.
 
-Henüz ayrı araç olmayanlar: kırpma, video kırpma, kareden görsel kaydetme, çözünürlük yükseltmeli indirme, proje kapağı. Bunlar `raw` ya da ajanla denenebilir.
+**Düzenleme ve indirme (`flow_library`)**
+
+| İşlem | Yol | MCP testi |
+|---|---|---|
+| `upscale` 2k | İndirme servisi (kök enjektörden) `UPSAMPLE_IMAGE`, `Io:1` | 1K tilki → 2048×2048 dosya |
+| `upscale` 4k | `Io:2` | Bu abonelikte `MODEL_ACCESS_DENIED`; araç açıkça söylüyor |
+| `trim_video` | `single_tile` → `set_video_trim_seconds` (`zh`/`uh`) | Kesme ve geri alma çalıştı |
+| `crop` | `crop_image` (`{top,left,bottom,right}` 0–1) | Orta yarı → 512×1024 yeni medya |
+| `save_frame` | `save_video_frame` (video, saniye) | Omni videosunun 3. saniyesi → 1280×720 görsel |
+| `set_project_cover` | Proje deposu `set_project_thumbnail` + kullanıcı seçimi bayrağı | Ana sayfadaki proje kartı balon görseline geçti |
+
+Video yükseltme (`UPSAMPLE_VIDEO`) kredi harcadığı için eklenmedi; ajandan istenebilir.
 
 **Krediler (arayüzde görünen)**
 - Görsel: 0
