@@ -172,8 +172,15 @@
           if (cm && typeof ns[cm[1]] === 'function') st.upscale = { cls: ns[cm[1]], prop: pm[1] };
         }
       }
-      const uv = src.match(/var m=yield a\.([\w$]+)\.([\w$]+)\(c\)\}catch\(v\)\{_\.SN\(a,\{error:v,zx:"Failed to upsample video"[\s\S]{0,2500}?_\.([\w$]+)\(a\.([\w$]+),\{oa:k,mC:c,M8:m,Io:f,Kl:g\}\)/);
-      if (uv && typeof ns[uv[3]] === 'function') st.upscaleVideo = { mediaSvc: uv[1], mediaFn: uv[2], run: ns[uv[3]], svc: uv[4] };
+      const uvf = src.match(/([\w$]+)=function\(\)\{var a=_\.p\(_\.[\w$]+\),b=a\.[\w$]+\.Bc\(\);return\{[\w$]+:[\s\S]{0,120}?mutationKey:\["UPSAMPLE_VIDEO"\]/);
+      if (uvf) {
+        const pm = src.match(new RegExp('this\\.([\\w$]+)=' + uvf[1].replace(/\$/g, '\\$') + '\\(\\)'));
+        if (pm) {
+          const k = src.lastIndexOf('=class{constructor(){', pm.index);
+          const cm = src.slice(Math.max(0, k - 16), k).match(/_\.([\w$]+)$/);
+          if (cm && typeof ns[cm[1]] === 'function') st.upscaleVideo = { cls: ns[cm[1]], prop: pm[1] };
+        }
+      }
       const tr = src.match(/c=_\.[\w$]+\(a,b\.mediaId\);var d=c\.[\w$]+;b\.([\w$]+)!==void 0&&\(d=b\.\1===null\?void 0:b\.\1\);var e=c\.[\w$]+;b\.([\w$]+)!==void 0/);
       if (tr) st.trim = { start: tr[1], end: tr[2] };
       const th = src.match(/a\.([\w$]+)\.mutate\(\{type:"set_project_thumbnail",([\w$]+):\(f=[\w$]+\(b\)\)!=null\?f:"",([\w$]+):!1\}\)/);
@@ -366,27 +373,33 @@
       return { mediaId, resolution: args.resolution || '2k', base64: b64 };
     }
     if (action === 'upscale_video') {
-      // Credits are charged by Flow. Not verified end to end (would spend credits).
-      const V = deep.state.upscaleVideo, U = deep.state.upscale;
-      if (!V || !U) throw new Error('DEEP_UNAVAILABLE: video yükseltme imzası bulunamadı');
+      // Same request Flow's grid page builds (Tid): the UPSAMPLE_VIDEO mutation of
+      // the upsample service. Flow charges credits for it.
+      const V = deep.state.upscaleVideo;
+      if (!V) throw new Error('DEEP_UNAVAILABLE: video yükseltme imzası bulunamadı');
       const injKey = Object.keys(H).find((k) => { try { return H[k] && typeof H[k].get === 'function' && H[k].get(H.constructor) === H; } catch { return false; } });
-      const D = H[injKey].get(U.cls);
+      const svc = H[injKey].get(V.cls);
       const t = findTile(args.id);
-      const mediaId = t ? t.primaryMediaId : args.id;
-      const IO = { '1080p': 2, '4k': 3 };
-      const io = IO[args.resolution || '1080p'];
+      if (!t || !t.primaryMediaId) throw new Error('NOT_FOUND: video ' + args.id);
+      const io = { '1080p': 2, '4k': 3 }[args.resolution || '1080p'];
       if (!io) throw new Error('resolution 1080p ya da 4k olmalı');
-      const media = await D[V.mediaSvc][V.mediaFn](mediaId);
       let res;
       try {
-        res = await V.run(D[V.svc], { oa: location.pathname.split('/')[2], mC: mediaId, M8: media, Io: io, Kl: undefined });
+        res = await svc[V.prop].mutation.mf({
+          oa: location.pathname.split('/')[2], mC: t.primaryMediaId, Io: io,
+          aspectRatio: t.aspectRatio && t.aspectRatio < 1 ? 1 : 2,
+          destination: t.workflowId ? { workflowId: t.workflowId } : undefined,
+          nR: String(Math.floor(Math.random() * 2147483647)),
+        });
       } catch (e) {
         const detail = JSON.stringify(e && (e.status || e.details || e.cause) || '').slice(0, 300);
         if (/ACCESS_DENIED/.test(detail)) throw new Error(`UPSCALE_DENIED: ${args.resolution || '1080p'} video yükseltme bu abonelikte kapalı.`);
         throw new Error('UPSCALE_VIDEO: ' + String(e) + ' ' + detail);
       }
-      const out = (Array.isArray(res) ? res : [res]).map((x) => { const v = x && Object.values(x); const id = v && v.find((y) => typeof y === 'string' && /^[0-9a-f-]{36}$/.test(y)); const status = v && v.find((y) => typeof y === 'string' && /^(success|failed|canceled|scheduled|pending)$/.test(y)); return { mediaId: id || null, status: status || null }; });
-      return { sourceMediaId: mediaId, resolution: args.resolution || '1080p', outputs: out };
+      const ids = new Set();
+      const walk = (x, d) => { if (!x || typeof x !== 'object' || d > 4) return; if (typeof x.getName === 'function') { try { const n = x.getName(); if (n) ids.add(String(n).replace(/^media\//, '')); } catch {} } for (const v of Object.values(x)) if (v && typeof v === 'object') walk(v, d + 1); };
+      walk(res, 0);
+      return { sourceMediaId: t.primaryMediaId, resolution: args.resolution || '1080p', outputs: [...ids].map((mediaId) => ({ mediaId })) };
     }
     if (action === 'trim_video') {
       const T = deep.state.trim;

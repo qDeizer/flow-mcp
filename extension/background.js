@@ -41,7 +41,9 @@ async function flowTabs() {
 async function pickTab(tabId) {
   if (tabId && tabs.has(tabId)) return tabId;
   const list = await chrome.tabs.query({ url: 'https://flow.google.com/*' });
-  const bridged = list.filter((t) => tabs.has(t.id));
+  // Newest bridge first: an old background tab's applet can go stale and answer
+  // every call with "service unavailable".
+  const bridged = list.filter((t) => tabs.has(t.id)).sort((a, b) => tabs.get(b.id).at - tabs.get(a.id).at);
   const toolTab = bridged.find((t) => /\/tool\//.test(t.url || ''));
   return (toolTab || bridged[0] || {}).id;
 }

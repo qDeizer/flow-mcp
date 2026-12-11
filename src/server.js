@@ -275,11 +275,27 @@ function imageSize(buf) {
 /** Persist a generate result (inline base64 or by media id) and return a compact description. */
 // Flow answers generate requests with a mediaId right away and keeps generating in
 // the background; FLOW_MEDIA_GET_BASE64 waits for the result (and fails if it failed).
+/**
+ * Fetch a media file as base64. Some media (e.g. "<id>_upsampled") come back from the
+ * base64 call as an HTML page; the signed content URL still serves the file.
+ */
+async function fetchMedia(mediaId, waitMs = 180000) {
+  let media = await flowCall('FLOW_MEDIA_GET_BASE64', { mediaId }, waitMs).catch(() => null);
+  const clean = media && media.base64 ? stripDataUrl(media.base64) : null;
+  const head = clean ? Buffer.from(clean.base64.slice(0, 64), 'base64').toString('latin1') : '';
+  if (clean && !/^\s*</.test(head) && !/html/i.test(media.mimeType || '')) return media;
+  const u = await flowCall('FLOW_MEDIA_GET_URL', { mediaId }, 60000);
+  const res = await fetch(u.url || u);
+  const type = res.headers.get('content-type') || '';
+  if (!res.ok || /html/i.test(type)) throw new Error(`MEDIA_NOT_READY: ${mediaId} henüz hazır değil (${res.status} ${type})`);
+  return { base64: Buffer.from(await res.arrayBuffer()).toString('base64'), mimeType: type.split(';')[0] };
+}
+
 async function materialize(result, { label, outDir, save = true, waitMs = 300000 }) {
   const out = { mediaId: result.mediaId };
   if (!save) return out;
   let media = result.base64 ? { base64: result.base64, mimeType: result.mimeType } : null;
-  if (!media) media = await flowCall('FLOW_MEDIA_GET_BASE64', { mediaId: result.mediaId }, waitMs);
+  if (!media) media = await fetchMedia(result.mediaId, waitMs);
   Object.assign(out, await writeMedia(media, { label, mediaId: result.mediaId, outDir }));
   return out;
 }
@@ -398,7 +414,7 @@ server.registerTool(
       bottom: z.number().optional().describe('crop: alt kenar 0–1 (varsayılan 1)'),
       right: z.number().optional().describe('crop: sağ kenar 0–1 (varsayılan 1)'),
       seconds: z.number().optional().describe('save_frame: videodaki saniye'),
-      resolution: z.enum(['2k', '4k', '1080p']).optional().describe('upscale: 2k | 4k (4k aboneliğe bağlı). upscale_video: 1080p | 4k (kredi harcar, doğrulanmadı).'),
+      resolution: z.enum(['2k', '4k', '1080p']).optional().describe('upscale: 2k | 4k (4k aboneliğe bağlı). upscale_video: 1080p | 4k (kredi harcar).'),
       start: z.number().optional().describe('trim_video için başlangıç saniyesi (null = baştan).'),
       end: z.number().optional().describe('trim_video için bitiş saniyesi (null = sona kadar).'),
       out_dir: outDirArg,
@@ -422,7 +438,22 @@ server.registerTool(
     const r = await bridge('library', { type: action, payload: rest }, action === 'upscale' ? 180000 : 60000);
     if (action === 'upscale_video' && r.outputs) {
       const files = [];
-      for (const o of r.outputs) if (o.mediaId) files.push(await materialize({ mediaId: o.mediaId }, { label: `upscaled-${r.resolution}`, outDir: out_dir, waitMs: 1200000 }).catch((e) => ({ mediaId: o.mediaId, error: e.message })));
+      for (const o of r.outputs) {
+        if (!o.mediaId) continue;
+        // Upscaling runs for a few minutes; poll until the file is served.
+        const until = Date.now() + 15 * 60 * 1000;
+        let item;
+        for (;;) {
+          try {
+            item = await materialize({ mediaId: o.mediaId }, { label: `upscaled-${r.resolution}`, outDir: out_dir });
+            break;
+          } catch (e) {
+            if (!/MEDIA_NOT_READY|geçici olarak/i.test(e.message) || Date.now() > until) { item = { mediaId: o.mediaId, error: e.message }; break; }
+            await new Promise((res) => setTimeout(res, 15000));
+          }
+        }
+        files.push(item);
+      }
       return { ...r, files };
     }
     if (action === 'upscale' && r.base64) {
@@ -692,7 +723,7 @@ server.registerTool(
     inputSchema: { media_id: z.string(), label: z.string().optional(), out_dir: outDirArg },
   },
   wrap(async (a) => {
-    const m = await flowCall('FLOW_MEDIA_GET_BASE64', { mediaId: a.media_id }, 180000);
+    const m = await fetchMedia(a.media_id);
     return { mediaId: a.media_id, ...(await writeMedia(m, { label: a.label || 'media', mediaId: a.media_id, outDir: a.out_dir })) };
   }),
 );
