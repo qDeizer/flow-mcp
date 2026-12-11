@@ -472,6 +472,7 @@ server.registerTool(
     inputSchema: {
       prompt: z.string(),
       session_id: z.string().optional().describe('Önceki yanıttaki session_id; verilmezse yeni sohbet açılır.'),
+      attachments: z.array(z.string()).optional().describe('Mesaja eklenecek proje öğeleri (mediaId, öğe kimliği ya da adı): görsel, video ya da karakter. Yükleme yapılmaz; arayüzde isteme sürüklemekle aynı.'),
       timeout_ms: z.number().int().optional().describe('Yanıt için en çok bekleme (varsayılan 180000).'),
     },
   },

@@ -160,7 +160,7 @@
       const en = src.match(/var c=b\.oa,d=b\.mutation,e=d\.([\w$]+),f=d\.([\w$]+),[\s\S]{0,400}?d\.mediaId\);[\s\S]{0,120}?m=_\.[\w$]+\(m,10,d\.([\w$]+)\.seed\);m=_\.[\w$]+\(m,11,d\.([\w$]+)\.seed\)/);
       const so = src.match(/case "create_scene":return [\w$]+\(a,\[[\w$]+\(\{id:b\.([\w$]+)\.id,[\w$]+:b\.[\w$]+,aspectRatio:b\.aspectRatio,([\w$]+):b\.\2\}\)\]\)/);
       const kindFn = (k) => { const x = src.match(new RegExp('_\\.[\\w$]+\\([\\w$]+,_\\.([\\w$]+),"Tile is not a ' + k + ' tile"\\)')); return x && typeof ns[x[1]] === 'function' ? ns[x[1]] : null; };
-      st.kindFns = { scene: kindFn('scene'), character: kindFn('character') };
+      st.kindFns = { scene: kindFn('scene'), character: kindFn('character'), video: kindFn('video') };
       if (sc && so) st.scene = { workflows: sc[1], coll: sc[2], newId: so[1], at: so[2] };
       if (as) st.addScene = { scene: as[1], workflows: as[2] };
       const up = src.match(/([\w$]+)=function\(a\)\{return _\.zs\(\(\)=>\(\{mutationKey:\["UPSAMPLE_IMAGE"\]/);
@@ -502,15 +502,32 @@
     return out;
   }
 
-  async function agentAsk({ prompt, session_id, timeout_ms = 180000 }) {
+  // Project items as agent attachments, the same entries the prompt box sends:
+  // {mediaType:'IMAGE'|'VIDEO', mediaId} or {mediaType:'CHARACTER', nc:<character tile id>}.
+  function agentAttachments(refs) {
+    if (!refs || !refs.length) return [];
+    const H = deep.holder, K = deep.state.lib, kf = deep.state.kindFns || {};
+    if (!H || !K) throw new Error('NO_STORE: ek göndermek için bu sayfa oturumunda önce bir üretim yapılmalı (görsel 0 kredi).');
+    const map = H[K.df]();
+    return refs.map((ref) => {
+      const t = map.get(ref) || [...map.values()].find((x) => x.primaryMediaId === ref || x.workflowId === ref || x.displayName === ref);
+      if (!t) throw new Error('NOT_FOUND: ek ' + ref);
+      if (kf.character && kf.character(t)) return { mediaType: 'CHARACTER', nc: t.id };
+      if (!t.primaryMediaId) throw new Error('UNSUPPORTED: ' + ref + ' görsel, video ya da karakter değil');
+      return { mediaType: kf.video && kf.video(t) ? 'VIDEO' : 'IMAGE', mediaId: t.primaryMediaId };
+    });
+  }
+
+  async function agentAsk({ prompt, session_id, attachments, timeout_ms = 180000 }) {
     const S = await agentSig();
+    const kc = agentAttachments(attachments);
     const projectId = location.pathname.split('/')[2];
     let sid = session_id;
     if (!sid) { sid = (await deep.newId()).id; S.register(S.service, sid, projectId); }
     const before = S.store.ha().get(sid);
     const turnIndex = before && Array.isArray(before[Object.keys(before).find((k) => Array.isArray(before[k]))]) ? before[Object.keys(before).find((k) => Array.isArray(before[k]))].length : 0;
     let sendErr = null;
-    S.service.sendMessage({ oa: projectId, Db: sid, Of: S.toContent({ Pc: S.toPrompt(String(prompt)), kc: [] }), Af: 'CHAT_PAGE', Tq: turnIndex }).catch((e) => { sendErr = String(e); });
+    S.service.sendMessage({ oa: projectId, Db: sid, Of: S.toContent({ Pc: S.toPrompt(String(prompt)), kc }), Af: 'CHAT_PAGE', Tq: turnIndex }).catch((e) => { sendErr = String(e); });
     const t0 = Date.now();
     let last = '', stableSince = Date.now(), turn = null;
     while (Date.now() - t0 < timeout_ms) {

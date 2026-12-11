@@ -152,6 +152,10 @@ MCP zincirinde doğrulananlar:
 
 Ajanın kendi araçları (kamera kontrollü video, uzatma, ses, storyboard vb.) bu yoldan istenebilir.
 
+**Ajana ek (`flow_agent` `attachments`)**
+
+Projedeki görsel, video ya da karakter, yükleme yapmadan kimliğiyle mesaja eklenir (arayüzde isteme sürüklemekle aynı: `{mediaType, mediaId}` / `{mediaType:'CHARACTER', nc}`). Test: tilki görseli eklenip "ekte ne var" sorulunca ajan "karla kaplı alanda oturan kızıl tilki" dedi.
+
 **Düzenleme ve indirme (`flow_library`)**
 
 | İşlem | Yol | MCP testi |
