@@ -1163,8 +1163,11 @@ server.registerTool(
     const pull = await run('git', ['pull', '--ff-only', 'origin', 'main'], { timeout: 120000 });
     if (!pull.ok) throw new Error('git pull başarısız: ' + (pull.stderr || pull.stdout).slice(0, 400));
     const changed = (await run('git', ['diff', '--name-only', before, 'HEAD'])).stdout.split('\n').filter(Boolean);
+    // npm install only when dependencies changed (a version bump alone does not need it).
+    const deps = (ref) => run('git', ['show', `${ref}:package.json`]).then((r) => { try { const j = JSON.parse(r.stdout); return JSON.stringify([j.dependencies || {}, j.optionalDependencies || {}]); } catch { return ''; } });
+    const depsChanged = changed.includes('package-lock.json') || (changed.includes('package.json') && (await deps(before)) !== (await deps('HEAD')));
     let npm = null;
-    if (changed.some((f) => f === 'package.json' || f === 'package-lock.json')) npm = await run('npm', ['install', '--no-audit', '--no-fund'], { timeout: 300000 });
+    if (depsChanged) npm = await run('npm', ['install', '--no-audit', '--no-fund'], { timeout: 300000 });
     let reload = null;
     if (changed.some((f) => f.startsWith('extension/'))) reload = await ext('reload', {}, 10000).catch((e) => ({ error: e.message }));
     const newPkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'));
