@@ -415,6 +415,20 @@ server.registerTool(
 );
 
 server.registerTool(
+  'flow_agent',
+  {
+    title: 'Flow ajanı',
+    description: "Flow'un kendi ajanına (sohbet paneli) mesaj gönderir ve yanıtını döndürür. Ajan projeyi görebilir; istenirse kendisi üretim de başlatabilir (kredi harcayabilir). session_id verilirse aynı sohbet sürer. Bu sayfa oturumunda önce bir üretim yapılmış olmalı (görsel 0 kredi).",
+    inputSchema: {
+      prompt: z.string(),
+      session_id: z.string().optional().describe('Önceki yanıttaki session_id; verilmezse yeni sohbet açılır.'),
+      timeout_ms: z.number().int().optional().describe('Yanıt için en çok bekleme (varsayılan 180000).'),
+    },
+  },
+  wrap(async (a) => bridge('agent', { payload: a }, (a.timeout_ms || 180000) + 10000)),
+);
+
+server.registerTool(
   'flow_reload_extension',
   {
     title: 'Eklentiyi yeniden yükle',

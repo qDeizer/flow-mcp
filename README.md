@@ -57,7 +57,8 @@ Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
 | Araç | Ne yapar | Kredi |
 |---|---|---|
 | `flow_status` | Eklenti, sekmeler, aktif araç, derin katman durumu | – |
-| `flow_library` | Kütüphane: listele, yeniden adlandır, favori, koleksiyona taşı, çöp/geri al, karakter oluştur, ham depo işlemi (`raw`) | – |
+| `flow_library` | Kütüphane: listele (medya/sahne/karakter/koleksiyon), yeniden adlandır, favori, koleksiyona taşı, çöp/geri al, karakter oluştur ve referans ekle, sahne oluştur ve klip ekle, ham depo işlemi (`raw`) | – |
+| `flow_agent` | Flow'un kendi ajanıyla sohbet; `session_id` ile çok turlu | ajan üretirse ✔ |
 | `flow_reload_extension` | Eklentiyi yeniden yükler, köprülü Flow sekmelerini yeniler (0.2+) | – |
 | `flow_open` | Flow sekmesini bir araç adresine götürür | – |
 | `flow_generate_image` | Görsel üretir (Nano Banana 3), dosyaya yazar, mediaId döndürür. `resolution: 2k`, `thinking`, `count` 1–4 derin katmandan | ✔ |
@@ -133,9 +134,25 @@ Depo bağı, bu sayfa oturumunda dağıtıcıdan geçen ilk istekte (herhangi bi
 
 MCP zincirinde doğrulananlar: list, rename, favorite (aç/kapa), move (ada göre koleksiyon, köke geri), trash, restore, create_character. Sayfa yenilendikten sonra ad ve çöp durumu korunuyor, yani değişiklikler sunucuya yazılıyor.
 
-Eksikler:
-- `list` karakterleri koleksiyondan ayırt etmiyor; medyası olmayan her öğeye "collection" diyor.
-- Karaktere referans görsel ve ses atama, sahne oluşturma ve Flow ajanı henüz yok. `raw` ile denenebilir.
+Doğrulanan diğer işlemler:
+- create_character, add_character_reference (`copy_media_into_entity`; yuva 0)
+- create_scene (`create_scene` + `UX`/`oc`), add_to_scene. Test sahnesi 3 klip oldu ve sayfa yenilendikten sonra korundu.
+- `list` türleri Flow'un kendi denetleyicilerinden geliyor. Bu denetleyiciler `"Tile is not a scene tile"` gibi metinlerden bulunuyor.
+
+**Flow ajanı (`flow_agent`)**
+
+Depo nesnesinin kök enjektörü (`holder.X.get(holder.constructor) === holder` olan alan), ajan servisini verir. Servis, `sendMessage` kaynağında `"CREATION_AGENT_SESSION"` geçen sınıf. Akış şöyle:
+1. Oturum kaydı ve içerik dönüştürücü imzayla bulunur.
+2. `sendMessage({oa, Db, Of, Af:"CHAT_PAGE", Tq:<tur no>})` gönderilir.
+3. Yanıt, oturum durumundan yapısal olarak okunur: `{text}` yanıt, `[{text}]` düşünceler.
+
+MCP zincirinde doğrulananlar:
+- Proje sorusu ("Bu projede toplam 8 video var.").
+- Aynı `session_id` ile ikinci tur, ajan önceki soruyu hatırladı.
+
+Ajanın kendi araçları (kamera kontrollü video, uzatma, ses, storyboard vb.) bu yoldan istenebilir.
+
+Henüz ayrı araç olmayanlar: kırpma, video kırpma, kareden görsel kaydetme, çözünürlük yükseltmeli indirme, proje kapağı. Bunlar `raw` ya da ajanla denenebilir.
 
 **Krediler (arayüzde görünen)**
 - Görsel: 0

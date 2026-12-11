@@ -158,7 +158,10 @@
       const sc = src.match(/\.Fr\(`projects\/\$\{a\}`\);m=_\.[\w$]+\(m,2,b\.([\w$]+)\);m=_\.[\w$]+\(m,3,b\.([\w$]+)\)/);
       const as = src.match(/k=_\.[\w$]+\(k,1,b\);k=_\.[\w$]+\(k,2,c\.([\w$]+)\);k=_\.[\w$]+\(k,3,c\.([\w$]+)\);k=_\.[\w$]+\(k,4,c\.position\)/);
       const en = src.match(/var c=b\.oa,d=b\.mutation,e=d\.([\w$]+),f=d\.([\w$]+),[\s\S]{0,400}?d\.mediaId\);[\s\S]{0,120}?m=_\.[\w$]+\(m,10,d\.([\w$]+)\.seed\);m=_\.[\w$]+\(m,11,d\.([\w$]+)\.seed\)/);
-      if (sc) st.scene = { workflows: sc[1], coll: sc[2] };
+      const so = src.match(/case "create_scene":return [\w$]+\(a,\[[\w$]+\(\{id:b\.([\w$]+)\.id,[\w$]+:b\.[\w$]+,aspectRatio:b\.aspectRatio,([\w$]+):b\.\2\}\)\]\)/);
+      const kindFn = (k) => { const x = src.match(new RegExp('_\\.[\\w$]+\\([\\w$]+,_\\.([\\w$]+),"Tile is not a ' + k + ' tile"\\)')); return x && typeof ns[x[1]] === 'function' ? ns[x[1]] : null; };
+      st.kindFns = { scene: kindFn('scene'), character: kindFn('character') };
+      if (sc && so) st.scene = { workflows: sc[1], coll: sc[2], newId: so[1], at: so[2] };
       if (as) st.addScene = { scene: as[1], workflows: as[2] };
       if (en) st.entityMedia = { entity: en[1], slot: en[2], a: en[3], b: en[4] };
       if (dfm && em) st.lib ={ df: dfm[1], id: em[1], sub: em[2], fav: em[3], trash: em[4], at: em[5], mode: em[6], coll: em[7] };
@@ -247,11 +250,13 @@
     const H = deep.holder, K = st.lib;
     if (!H) throw new Error('NO_STORE: Bu sayfa oturumunda henüz bir üretim yapılmadı; önce bir görsel üret (0 kredi), sonra tekrar dene.');
     const map = H[K.df]();
+    const kf = st.kindFns || {};
+    const kindOf = (t) => { try { if (kf.scene && kf.scene(t)) return 'scene'; if (kf.character && kf.character(t)) return 'character'; } catch {} return 'collection'; };
     const view = (t) => ({
       id: t.id,
       name: t.displayName || '',
       mediaId: t.primaryMediaId || null,
-      kind: t.primaryMediaId ? 'media' : 'collection',
+      kind: t.primaryMediaId ? 'media' : kindOf(t),
       favorited: !!t[K.fav],
       trashed: !!t[K.trash],
       collectionId: t[K.coll] || null,
@@ -289,7 +294,8 @@
       const tiles = workflowsOf(args.media_ids);
       const ratio = args.aspect_ratio === '9:16' ? 0.5625 : 16 / 9;
       const before = new Set(map.keys());
-      const m = { type: 'create_scene', aspectRatio: ratio, [S.workflows]: tiles.map((t) => t.workflowId) };
+      if (!deep.newId) throw new Error('DEEP_UNAVAILABLE: kimlik üretici bulunamadı');
+      const m = { type: 'create_scene', aspectRatio: ratio, [S.workflows]: tiles.map((t) => t.workflowId), [S.newId]: await deep.newId(), [S.at]: new Date() };
       if (args.collection_id) { const c = findTile(args.collection_id); if (c) m[S.coll] = c.id; }
       const r = await deep.base(H, m);
       const created = [...H[K.df]().values()].find((t) => !before.has(t.id));
@@ -341,6 +347,73 @@
     return { result: r && r.type, item: after ? view(after) : null };
   }
 
+  // Flow agent: the chat service is reached through the root injector that the
+  // store holder keeps (the own property p with p.get(holder.constructor) === holder).
+  // Functions are located by signatures in Flow's JS; the reply is read
+  // structurally from the session state ({text} = answer, [{text}] = thoughts).
+  const agentState = { sig: null };
+  async function agentSig() {
+    if (agentState.sig) return agentState.sig;
+    const st = await deepInit();
+    if (!st.ok) throw new Error('DEEP_UNAVAILABLE: ' + st.reason);
+    const H = deep.holder;
+    if (!H) throw new Error('NO_STORE: Bu sayfa oturumunda henüz bir üretim yapılmadı; önce bir görsel üret (0 kredi), sonra tekrar dene.');
+    const ns = findNamespace();
+    const src = await loadFlowSource();
+    const pick = (re) => { const m = src.match(re); return m && typeof ns[m[1]] === 'function' ? ns[m[1]] : null; };
+    const register = pick(/k&&!F&&_\.([\w$]+)\(b,c,f\)/);
+    const toContent = pick(/sendMessage\(Object\.assign\(\{\},\{oa:b,Db:d,Of:_\.([\w$]+)\(e\),Pp:g\}/);
+    const toPrompt = pick(/Pc:_\.([\w$]+)\(c\),aspectRatio:f,imageModelFamilyId/);
+    const Cls = Object.values(ns).find((v) => typeof v === 'function' && v.prototype && typeof v.prototype.sendMessage === 'function' && fnToString.call(v.prototype.sendMessage).includes('"CREATION_AGENT_SESSION"'));
+    const injKey = Object.keys(H).find((k) => { try { return H[k] && typeof H[k].get === 'function' && H[k].get(H.constructor) === H; } catch { return false; } });
+    if (!register || !toContent || !toPrompt || !Cls || !injKey || !deep.newId) throw new Error('DEEP_UNAVAILABLE: ajan imzaları eksik');
+    const service = H[injKey].get(Cls);
+    // the session-state store: an own object of the service with ha() returning a Map
+    const storeKey = Object.keys(service).find((k) => { try { const v = service[k]; if (!v || typeof v.ha !== 'function' || typeof v.reset !== 'function') return false; const m = v.ha(); return !!m && typeof m.get === 'function'; } catch { return false; } });
+    if (!storeKey) throw new Error('DEEP_UNAVAILABLE: ajan durum deposu bulunamadı');
+    agentState.sig = { service, register, toContent, toPrompt, store: service[storeKey] };
+    return agentState.sig;
+  }
+
+  function readTurn(turn) {
+    const out = { answer: '', thoughts: [], error: turn && turn.errorMessage ? String(turn.errorMessage) : null };
+    const reply = turn && Object.values(turn).find((v) => v && typeof v === 'object' && !Array.isArray(v) && Object.values(v).some((x) => x && typeof x === 'object' && typeof x.text === 'string'));
+    if (reply) {
+      for (const v of Object.values(reply)) {
+        if (Array.isArray(v)) v.forEach((x) => x && typeof x.text === 'string' && out.thoughts.push(x.text));
+        else if (v && typeof v === 'object' && typeof v.text === 'string') out.answer += v.text;
+      }
+    }
+    return out;
+  }
+
+  async function agentAsk({ prompt, session_id, timeout_ms = 180000 }) {
+    const S = await agentSig();
+    const projectId = location.pathname.split('/')[2];
+    let sid = session_id;
+    if (!sid) { sid = (await deep.newId()).id; S.register(S.service, sid, projectId); }
+    const before = S.store.ha().get(sid);
+    const turnIndex = before && Array.isArray(before[Object.keys(before).find((k) => Array.isArray(before[k]))]) ? before[Object.keys(before).find((k) => Array.isArray(before[k]))].length : 0;
+    let sendErr = null;
+    S.service.sendMessage({ oa: projectId, Db: sid, Of: S.toContent({ Pc: S.toPrompt(String(prompt)), kc: [] }), Af: 'CHAT_PAGE', Tq: turnIndex }).catch((e) => { sendErr = String(e); });
+    const t0 = Date.now();
+    let last = '', stableSince = Date.now(), turn = null;
+    while (Date.now() - t0 < timeout_ms) {
+      await new Promise((r) => setTimeout(r, 1000));
+      if (sendErr) throw new Error('AGENT: ' + sendErr);
+      const st = S.store.ha().get(sid);
+      const arr = st && st[Object.keys(st).find((k) => Array.isArray(st[k]))];
+      turn = arr && arr[turnIndex];
+      if (!turn) continue;
+      const r = readTurn(turn);
+      if (r.error) return { session_id: sid, turn: turnIndex, ...r };
+      const sig = r.answer + '|' + r.thoughts.length;
+      if (sig !== last) { last = sig; stableSince = Date.now(); }
+      else if (r.answer && Date.now() - stableSince > 6000) return { session_id: sid, turn: turnIndex, ...r };
+    }
+    return { session_id: sid, turn: turnIndex, ...readTurn(turn), timedOut: true };
+  }
+
   function status() {
     const host = activeHost();
     return {
@@ -371,6 +444,10 @@
     const { rid, op } = msg;
     if (op === 'status') return reply(rid, true, status());
     if (op === 'getCompile') return reply(rid, true, lastCompile);
+    if (op === 'agent') {
+      agentAsk(msg.payload || {}).then((r) => reply(rid, true, r), (err) => reply(rid, false, err));
+      return;
+    }
     if (op === 'library') {
       library(msg.type, msg.payload).then((r) => reply(rid, true, r), (err) => reply(rid, false, err));
       return;
