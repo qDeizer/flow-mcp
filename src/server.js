@@ -217,9 +217,17 @@ async function ensureFlowPage() {
 async function openTool(projectId, toolId) {
   const url = withAuth(`https://flow.google.com/project/${projectId}/tool/${toolId}`);
   const r = await ext('navigate', { url }, 40000);
+  // Flow may redirect: /u/N/ instead of ?authuser=N, or a template tool opened
+  // as the account's own copy under a new id. Accept any tool of this project
+  // and remember the id that actually opened.
+  const inProject = (u) => new RegExp(`/project/${projectId}/tool/([0-9a-f-]{36})`).exec(u || '');
   for (let i = 0; i < 60; i++) {
     const s = await bridge('status', { tabId: r.tabId }, 5000).catch(() => null);
-    if (s && s.hasApplet && sameTarget(s.appletUrl, url)) return { ...r, url, bridge: s };
+    const m = s && s.hasApplet && inProject(s.appletUrl);
+    if (m) {
+      if (m[1] !== toolId) saveState({ projectId, toolId: m[1] });
+      return { ...r, url: s.appletUrl, toolId: m[1], bridge: s };
+    }
     await new Promise((res) => setTimeout(res, 500));
   }
   throw new Error(`NO_APPLET: araç açılmadı (${url}).`);
@@ -259,15 +267,17 @@ function ensureApplet() {
     let toolId = st.toolId || process.env.FLOW_MCP_TOOL_ID;
     if (!projectId || !toolId) {
       await ensureFlowPage();
+      // Project first: the tool list loads on project pages.
+      if (!projectId) {
+        const p = await pageOp('projects', { type: 'list', payload: {} }, 30000);
+        projectId = p.projects && p.projects[0] && p.projects[0].id;
+        if (!projectId) projectId = (await pageOp('projects', { type: 'create', payload: { title: 'flow-mcp' } }, 30000)).id;
+        saveState({ projectId });
+      }
       if (!toolId) {
         const t = await listTools(projectId);
         toolId = t.tools && t.tools[0] && t.tools[0].id;
         if (!toolId) throw new Error('NO_TOOL: Bu hesapta hiç Flow aracı yok; Flow\'da bir araç ekle ya da flow_projects open ile tool_id ver.');
-      }
-      if (!projectId) {
-        const p = await bridge('projects', { type: 'list', payload: {} }, 30000);
-        projectId = p.projects && p.projects[0] && p.projects[0].id;
-        if (!projectId) projectId = (await bridge('projects', { type: 'create', payload: { title: 'flow-mcp' } }, 30000)).id;
       }
       saveState({ projectId, toolId });
     }
@@ -574,9 +584,10 @@ server.registerTool(
       saveState({ authuser: hit.authuser, projectId: null, toolId: null });
       await ext('navigate', { url: withAuth('https://flow.google.com/') }, 40000);
       let info = null;
+      // Wait until the new page's services are up (injector + credits), not just the email.
       for (let i = 0; i < 30; i++) {
         info = await bridge('account', {}, 15000).catch(() => null);
-        if (info && info.email) break;
+        if (info && info.email && info.injector && info.credits) break;
         await new Promise((r) => setTimeout(r, 1000));
       }
       const okSwitch = info && (info.email || '').toLowerCase() === (hit.email || '').toLowerCase();
@@ -639,7 +650,7 @@ server.registerTool(
       if (!toolId) throw new Error('NO_TOOL: açacak araç yok; tool_id ver.');
       saveState({ projectId: a.project_id, toolId });
       const o = await openTool(a.project_id, toolId);
-      return { projectId: a.project_id, toolId, tabId: o.tabId, worker: o.worker };
+      return { projectId: a.project_id, toolId: o.toolId || toolId, tabId: o.tabId, worker: o.worker };
     }
     throw new Error('bilinmeyen action');
   }),
