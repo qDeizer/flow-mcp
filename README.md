@@ -36,21 +36,24 @@ Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
 
 ## Kurulum
 
-1. Bağımlılıkları kur: `npm install` (zaten kurulu).
-2. Eklentiyi Chrome'a yükle:
-   1. `chrome://extensions` sayfasını aç.
-   2. Sağ üstten **Geliştirici modu**nu aç.
-   3. **Paketlenmemiş öğe yükle** ile `~/Projeler/flow-mcp/extension` klasörünü seç.
-3. Flow sekmesini yenile, sonra bir araç aç (…/project/<id>/tool/<id>).
-4. MCP istemcisine ekle. Claude Code için:
+Kısa yol:
+
+1. `git clone https://github.com/qDeizer/flow-mcp.git && cd flow-mcp && npm install`
+2. Chrome'da `chrome://extensions` → Geliştirici modu → **Paketlenmemiş öğe yükle** → `extension/` klasörü.
+3. MCP istemcisine ekle (Claude Code):
    ```bash
    claude mcp add --scope user flow -- node /path/to/flow-mcp/src/server.js
    ```
+4. `flow_doctor` çağır; bütün maddeler `ok` olmalı.
 
-**Ortam değişkenleri:**
-- `FLOW_MCP_OUT_DIR`: çıktı klasörü. Varsayılan `~/Pictures/flow-mcp`.
-- `FLOW_MCP_IMAGE_MODEL`: görsel modeli. Varsayılan `🍌 Nano Banana 3`.
-- `FLOW_MCP_PORT`: hub portu. Varsayılan `17345`.
+Codex, Claude Desktop ve diğer istemciler, ortam değişkenleri, güncelleme, kaldırma ve sık sorunlar için: **[docs/INSTALL.md](docs/INSTALL.md)**.
+
+## Ajanlar için
+
+- **[AGENTS.md](AGENTS.md):** MCP'yi kullanan ajanın kuralları (hata kategorileri, kredi, hesap). Ayrıca bozulmada ne yapılacağı, düzeltmenin bu depoya PR olarak nasıl gönderileceği ve yeni sürümün nasıl fark edilip alınacağı.
+- **[docs/REPAIR.md](docs/REPAIR.md):** Onarım rehberi. Katmanlar, `flow_doctor` maddeleri, bütün içerik imzaları ve çapaları, test listesi.
+- **Sunucu talimatı:** MCP bağlanınca istemciye kısa bir talimat da gider (kullanım, hata, onarım ve güncelleme yolu).
+- **Sürüm:** `package.json` ve `extension/manifest.json` aynı sürümü taşır. `flow_update` bunu `origin/main` ile karşılaştırır. Değişiklikler: [CHANGELOG.md](CHANGELOG.md).
 
 ## Araçlar
 
@@ -63,6 +66,9 @@ Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
 | `flow_account` | Açık hesap (e-posta, ad, `authuser`), kalan kredi (abonelik + ek), Chrome'daki hesaplar, hesap değiştirme, hesap ekleme (görünür hesap seçici) | – |
 | `flow_projects` | Projeleri listele (sayfalı), oluştur, aç (sonraki üretimler oraya gider), seçili proje/araç, hesaptaki araçlar | – |
 | `flow_errors` | Flow'un hata kodları ve kendi mesajları; son başarısız üretimler | – |
+| `flow_doctor` | Bütün katmanların teşhisi (eklenti, sürüm, enjektör, imzalar, hesap, güncelleme); kırılan her madde için onarım bölümü | – |
+| `flow_update` | `origin/main` ile sürüm karşılaştırma (`check`), güvenli güncelleme (`apply`) | – |
+| `flow_dump_source` | Onarım için Flow'un güncel JS kaynağını `captures/host.js` dosyasına yazar | – |
 | `flow_open` | Bir Flow adresini gizli çalışma sekmesinde açar (genelde gerekmez) | – |
 | `flow_generate_image` | Görsel üretir (Nano Banana 3), dosyaya yazar, mediaId döndürür. `resolution: 2k`, `thinking`, `count` 1–4 derin katmandan | ✔ |
 | `flow_generate_video` | Video üretir (Veo); `count` 1–4 ve 1080p/4k derin katmandan | ✔ |

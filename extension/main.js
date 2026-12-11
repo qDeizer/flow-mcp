@@ -244,7 +244,7 @@
       const em = src.match(/find\(g=>g\.id===c\.([\w$]+)\),f=c\.([\w$]+);switch\(f\.type\)\{case "set_favorited":return [\w$]+\(a,b,e,f\.([\w$]+)\);case "set_trashed":return [\w$]+\(a,b,e,f\.([\w$]+),f\.([\w$]+),f\.([\w$]+)\);case "set_display_name":return [\w$]+\(a,b,e,f\.displayName\);[\s\S]{0,200}?case "set_parent_collection_id":return [\w$]+\(a,b,e,f\.([\w$]+)\)/);
       const ce = src.match(/\{oa:b,([\w$]+):c\.\1,displayName:c\.displayName,[\w$]+:c\.[\w$]+,[\w$]+:c\.[\w$]+,[\w$]+:c\.[\w$]+\}\);if\(c\.\1===2\)/);
       if (ce) st.entityKind = ce[1];
-      const sc = src.match(/\.Fr\(`projects\/\$\{a\}`\);m=_\.[\w$]+\(m,2,b\.([\w$]+)\);m=_\.[\w$]+\(m,3,b\.([\w$]+)\)/);
+      const sc = src.match(/\.[\w$]+\(`projects\/\$\{a\}`\);m=_\.[\w$]+\(m,2,b\.([\w$]+)\);m=_\.[\w$]+\(m,3,b\.([\w$]+)\)/);
       const as = src.match(/k=_\.[\w$]+\(k,1,b\);k=_\.[\w$]+\(k,2,c\.([\w$]+)\);k=_\.[\w$]+\(k,3,c\.([\w$]+)\);k=_\.[\w$]+\(k,4,c\.position\)/);
       const en = src.match(/var c=b\.oa,d=b\.mutation,e=d\.([\w$]+),f=d\.([\w$]+),[\s\S]{0,400}?d\.mediaId\);[\s\S]{0,120}?m=_\.[\w$]+\(m,10,d\.([\w$]+)\.seed\);m=_\.[\w$]+\(m,11,d\.([\w$]+)\.seed\)/);
       const so = src.match(/case "create_scene":return [\w$]+\(a,\[[\w$]+\(\{id:b\.([\w$]+)\.id,[\w$]+:b\.[\w$]+,aspectRatio:b\.aspectRatio,([\w$]+):b\.\2\}\)\]\)/);
@@ -252,7 +252,7 @@
       st.kindFns = { scene: kindFn('scene'), character: kindFn('character'), video: kindFn('video') };
       if (sc && so) st.scene = { workflows: sc[1], coll: sc[2], newId: so[1], at: so[2] };
       if (as) st.addScene = { scene: as[1], workflows: as[2] };
-      const up = src.match(/([\w$]+)=function\(a\)\{return _\.zs\(\(\)=>\(\{mutationKey:\["UPSAMPLE_IMAGE"\]/);
+      const up = src.match(/([\w$]+)=function\(a\)\{return _\.[\w$]+\(\(\)=>\(\{mutationKey:\["UPSAMPLE_IMAGE"\]/);
       if (up) {
         const pm = src.match(new RegExp('this\\.([\\w$]+)=' + up[1].replace(/\$/g, '\\$') + '\\(this\\.[\\w$]+\\)'));
         if (pm) {
@@ -261,7 +261,7 @@
           if (cm && typeof ns[cm[1]] === 'function') st.upscale = { cls: ns[cm[1]], prop: pm[1] };
         }
       }
-      const uvf = src.match(/([\w$]+)=function\(\)\{var a=_\.p\(_\.[\w$]+\),b=a\.[\w$]+\.Bc\(\);return\{[\w$]+:[\s\S]{0,120}?mutationKey:\["UPSAMPLE_VIDEO"\]/);
+      const uvf = src.match(/([\w$]+)=function\(\)\{var a=_\.[\w$]+\(_\.[\w$]+\),b=a\.[\w$]+\.[\w$]+\(\);return\{[\w$]+:[\s\S]{0,120}?mutationKey:\["UPSAMPLE_VIDEO"\]/);
       if (uvf) {
         const pm = src.match(new RegExp('this\\.([\\w$]+)=' + uvf[1].replace(/\$/g, '\\$') + '\\(\\)'));
         if (pm) {
@@ -276,7 +276,7 @@
       if (th) st.thumb = { store: th[1], media: th[2], flag: th[3] };
       const fr = src.match(/\{oa:c\.oa,([\w$]+):c\.\1,([\w$]+):c\.\2,[\w$]+:c\.([\w$]+)\.seed,[\w$]+:c\.([\w$]+)\.seed,([\w$]+):c\.\5,aspectRatio:c\.aspectRatio,fileName:c\.displayName\}/);
       if (fr) st.frame = { video: fr[1], at: fr[2], a: fr[3], b: fr[4], dims: fr[5] };
-      const cr = src.match(/GN\(a,\{oa:b,workflowId:c\.workflowId,jc:new Date\}\);_\.yN\(a,b,c\);let d=\(yield a\.[\w$]+\.mf\(\{mediaId:c\.([\w$]+),[\w$]+:1,([\w$]+):c\.\2,[\w$]+:c\.([\w$]+)\.seed\}\)\)/);
+      const cr = src.match(/[\w$]+\(a,\{oa:b,workflowId:c\.workflowId,[\w$]+:new Date\}\);_\.[\w$]+\(a,b,c\);let d=\(yield a\.[\w$]+\.mf\(\{mediaId:c\.([\w$]+),[\w$]+:1,([\w$]+):c\.\2,[\w$]+:c\.([\w$]+)\.seed\}\)\)/);
       if (cr) st.crop = { media: cr[1], rect: cr[2], id: cr[3] };
       if (en) st.entityMedia = { entity: en[1], slot: en[2], a: en[3], b: en[4] };
       if (dfm && em) st.lib ={ df: dfm[1], id: em[1], sub: em[2], fav: em[3], trash: em[4], at: em[5], mode: em[6], coll: em[7] };
@@ -487,6 +487,29 @@
     let ts = '';
     try { ts = String(msg.toString()); } catch {}
     return cand.find((s) => ts.startsWith(s)) || cand[0] || '';
+  }
+
+  /** Which content signatures matched on this page (for flow_doctor / repair). */
+  async function signatureReport() {
+    const st = await deepInit();
+    const E = st.errors || {};
+    const P = st.projects || {};
+    const r = {
+      page: location.pathname.replace(/[0-9a-f-]{36}/g, '<id>'),
+      init: st.ok ? 'ok' : (st.reason || 'başarısız'),
+      injector: INJ.via || null,
+      injectName: st.injectName || null,
+      generation: { dispatcher: !!st.dispatcher, appletTag: !!st.appletKey, thinking: !!st.thinkKey, newId: !!st.idFn, note: st.gen ? undefined : st.genReason },
+      store: { class: !!st.storeClass, instance: !!(deep.holder || (st.storeClass && INJ.byToken.get(st.storeClass))) },
+      library: { tiles: !!st.lib, kinds: !!(st.kindFns && st.kindFns.scene && st.kindFns.character), video: !!(st.kindFns && st.kindFns.video), character: !!st.entityKind, characterRef: !!st.entityMedia, scene: !!st.scene, addScene: !!st.addScene },
+      edit: { upscale: !!st.upscale, upscaleVideo: !!st.upscaleVideo, trim: !!st.trim, crop: !!st.crop, frame: !!st.frame, cover: !!st.thumb },
+      account: { profile: !!st.profileClass, credits: !!st.creditsClass },
+      projects: { create: !!P.create, list: !!P.list, tools: !!st.applets },
+      errors: { table: !!E.table, message: !!E.message, extract: !!E.extract, sources: E.imageSource !== undefined },
+      applet: !!activeHost(),
+    };
+    try { await agentSig(); r.agent = true; } catch (e) { r.agent = false; r.agentNote = String(e.message || e).slice(0, 160); }
+    return r;
   }
 
   async function account() {
@@ -792,8 +815,9 @@
     if (agentState.sig) return agentState.sig;
     const st = await deepInit();
     if (!st.ok) throw new Error('DEEP_UNAVAILABLE: ' + st.reason);
+    if (!deep.holder && st.storeClass) deep.holder = INJ.byToken.get(st.storeClass) || null;
     const H = deep.holder;
-    if (!H) throw new Error('NO_STORE: Bu sayfa oturumunda henüz bir üretim yapılmadı; önce bir görsel üret (0 kredi), sonra tekrar dene.');
+    if (!H && !envInjector()) throw new Error('NO_STORE: Flow servislerine ulaşılamadı; flow_reload_extension ya da bir üretim dene.');
     const ns = findNamespace();
     const src = await loadFlowSource();
     const pick = (re) => { const m = src.match(re); return m && typeof ns[m[1]] === 'function' ? ns[m[1]] : null; };
@@ -801,9 +825,16 @@
     const toContent = pick(/sendMessage\(Object\.assign\(\{\},\{oa:b,Db:d,Of:_\.([\w$]+)\(e\),Pp:g\}/);
     const toPrompt = pick(/Pc:_\.([\w$]+)\(c\),aspectRatio:f,imageModelFamilyId/);
     const Cls = Object.values(ns).find((v) => typeof v === 'function' && v.prototype && typeof v.prototype.sendMessage === 'function' && fnToString.call(v.prototype.sendMessage).includes('"CREATION_AGENT_SESSION"'));
-    const injKey = Object.keys(H).find((k) => { try { return H[k] && typeof H[k].get === 'function' && H[k].get(H.constructor) === H; } catch { return false; } });
-    if (!register || !toContent || !toPrompt || !Cls || !injKey || !deep.newId) throw new Error('DEEP_UNAVAILABLE: ajan imzaları eksik');
-    const service = H[injKey].get(Cls);
+    const injKey = H ? Object.keys(H).find((k) => { try { return H[k] && typeof H[k].get === 'function' && H[k].get(H.constructor) === H; } catch { return false; } }) : null;
+    if (!register || !toContent || !toPrompt || !Cls || !deep.newId) throw new Error('DEEP_UNAVAILABLE: ajan imzaları eksik');
+    // The agent service is component-scoped: take the instance the page created,
+    // else resolve through the store's node injector, else the root injector.
+    let service = INJ.byToken.get(Cls) || null;
+    for (const inj of [injKey ? H[injKey] : null, envInjector()]) {
+      if (service || !inj) continue;
+      try { service = inj.get(Cls); } catch {}
+    }
+    if (!service) throw new Error('DEEP_UNAVAILABLE: ajan servisine ulaşılamadı (bu sayfada ajan paneli yüklenmemiş olabilir)');
     // the session-state store: an own object of the service with ha() returning a Map
     const storeKey = Object.keys(service).find((k) => { try { const v = service[k]; if (!v || typeof v.ha !== 'function' || typeof v.reset !== 'function') return false; const m = v.ha(); return !!m && typeof m.get === 'function'; } catch { return false; } });
     if (!storeKey) throw new Error('DEEP_UNAVAILABLE: ajan durum deposu bulunamadı');
@@ -926,6 +957,14 @@
     }
     if (op === 'errors') {
       deepInit().then(() => reply(rid, true, { catalog: errorCatalog(), recent: errs.recent.slice(-10), failures: [...errs.failures].slice(-10).map(([k, v]) => ({ mediaId: k, ...v })) }), (err) => reply(rid, false, err));
+      return;
+    }
+    if (op === 'signatures') {
+      signatureReport().then((r) => reply(rid, true, r), (err) => reply(rid, false, err));
+      return;
+    }
+    if (op === 'source') {
+      loadFlowSource().then((src) => reply(rid, true, { url: location.href, length: src.length, source: src }), (err) => reply(rid, false, err));
       return;
     }
     if (op === 'explain') {

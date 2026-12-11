@@ -1,6 +1,6 @@
 {
   "name": "flow-mcp",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Google Flow araçlarını (flow-sdk) AI ajanlarına MCP olarak açan yerel sunucu",
   "type": "module",
   "bin": {

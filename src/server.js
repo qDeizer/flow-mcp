@@ -18,9 +18,14 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 
 const PORT = Number(process.env.FLOW_MCP_PORT || 17345);
 const HOME_DIR = path.join(os.homedir(), '.flow-mcp');
+const REPO_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const PKG = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'));
+const VERSION = PKG.version;
+const UPSTREAM = 'qDeizer/flow-mcp';
 const OUT_DIR = process.env.FLOW_MCP_OUT_DIR || path.join(os.homedir(), 'Pictures', 'flow-mcp');
 const DEFAULT_IMAGE_MODEL = process.env.FLOW_MCP_IMAGE_MODEL || '🍌 Nano Banana 3';
 // Model display names as Flow shows them (11 Dec 2026). An unknown image model name is
@@ -499,7 +504,65 @@ const wrap = (fn) => async (args) => {
 
 // ---------------------------------------------------------------- MCP tools
 
-const server = new McpServer({ name: 'flow-mcp', version: '0.3.0' });
+const INSTRUCTIONS = `flow-mcp ${VERSION}: Google Flow (flow.google.com) kullanıcının kendi Chrome oturumu ve aboneliğiyle, DOM'a dokunmadan.
+Kullanım:
+- Çıktılar dosyaya yazılır, yolu döner; base64 sohbete gelmez. Referanslar mediaId ya da yerel dosya yolu olabilir.
+- Gerekli Flow sayfasını MCP kendisi gizli bir çalışma penceresinde açar; flow_open genelde gerekmez. Proje: flow_projects (list/create/open). Hesap ve kredi: flow_account (info/accounts/switch/add).
+- Kredi harcayan işlemlerden önce gerekirse flow_account info ile krediyi kontrol et. Video üretimi ve video yükseltme kredi harcar.
+- Hatalar "Hata [kategori · KOD] …" biçiminde gelir (quota, plan, policy, busy, account, input, failed). policy reddini istemi değiştirmeden tekrarlama; busy ise bekleyip tekrar dene; quota/plan kullanıcıya bildirilir.
+Bozulursa:
+- Önce flow_doctor çağır: hangi katmanın (eklenti, sürüm, imza, enjektör, araç) kırıldığını ve düzeltme adımını söyler.
+- Onarım rehberi: ${REPO_DIR}/docs/REPAIR.md. Kurulum: docs/INSTALL.md. Ajan kuralları: AGENTS.md.
+- Flow'un kodu değiştiyse flow_dump_source ile güncel kaynağı alıp imzayı yeniden bul; düzeltmeyi test edip ${UPSTREAM} deposuna PR olarak gönder (AGENTS.md'deki akış).
+Güncelleme: oturum başında ya da bir şey ters gidince flow_update check; yeni sürüm varsa flow_update apply, sonra MCP sunucusunu yeniden başlat.`;
+
+const server = new McpServer({ name: 'flow-mcp', version: VERSION }, { instructions: INSTRUCTIONS });
+
+// --------------------------------------------------------------- versions
+function run(cmd, args, opts = {}) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { cwd: REPO_DIR, timeout: opts.timeout || 60000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ ok: !err, code: err ? err.code : 0, stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() });
+    });
+  });
+}
+const cmpVersion = (a, b) => {
+  const pa = String(a || '0').split('.').map(Number), pb = String(b || '0').split('.').map(Number);
+  for (let i = 0; i < 3; i++) { if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0); }
+  return 0;
+};
+async function upstreamVersion() {
+  const git = await run('git', ['rev-parse', '--is-inside-work-tree']);
+  const out = { local: VERSION, git: git.ok };
+  if (git.ok) {
+    const branch = await run('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const dirty = await run('git', ['status', '--porcelain', '--untracked-files=no']);
+    out.branch = branch.stdout;
+    out.dirty = !!dirty.stdout;
+    const f = await run('git', ['fetch', '--quiet', 'origin'], { timeout: 30000 });
+    if (f.ok) {
+      const remoteRef = 'origin/main';
+      const behind = await run('git', ['rev-list', '--count', `HEAD..${remoteRef}`]);
+      const ahead = await run('git', ['rev-list', '--count', `${remoteRef}..HEAD`]);
+      const pkg = await run('git', ['show', `${remoteRef}:package.json`]);
+      out.behind = Number(behind.stdout) || 0;
+      out.ahead = Number(ahead.stdout) || 0;
+      try { out.remote = JSON.parse(pkg.stdout).version; } catch {}
+      if (out.behind) out.changes = (await run('git', ['log', '--oneline', `HEAD..${remoteRef}`, '-n', '15'])).stdout.split('\n').filter(Boolean);
+    } else out.fetchError = f.stderr.slice(0, 200);
+  }
+  if (!out.remote) {
+    try {
+      const r = await fetch(`https://raw.githubusercontent.com/${UPSTREAM}/main/package.json`);
+      if (r.ok) out.remote = (await r.json()).version;
+    } catch (e) { out.fetchError = String(e.message || e); }
+  }
+  out.updateAvailable = !!(out.remote && cmpVersion(out.remote, VERSION) > 0) || !!out.behind;
+  return out;
+}
+let updateInfo = null;
+setTimeout(() => { upstreamVersion().then((u) => { updateInfo = u; if (u.updateAvailable) log(`update available: ${u.local} -> ${u.remote}`); }).catch(() => {}); }, 3000);
+
 const CREDITS = ' Google Flow abonelik kredisi harcar.';
 const outDirArg = z.string().optional().describe(`Dosyanın yazılacağı klasör. Varsayılan: ${OUT_DIR}`);
 const mediaList = z.array(z.string()).optional().describe('Flow mediaId ya da yerel dosya yolu listesi; dosyalar gizli olarak yüklenir.');
@@ -524,6 +587,7 @@ server.registerTool(
       tabs,
       bridge: bridgeStatus,
       outDir: OUT_DIR,
+      version: { server: VERSION, extension: hub.extensionVersion || null, match: !hub.extensionVersion || hub.extensionVersion === VERSION, update: updateInfo && updateInfo.updateAvailable ? { remote: updateInfo.remote, behind: updateInfo.behind } : null },
       hint: bridgeStatus.hasApplet ? 'Hazır.' : 'Araç açık değil; ilk üretimde seçili (yoksa en son) proje ve ilk araç gizli çalışma sekmesinde kendiliğinden açılır.',
     };
   }),
@@ -1032,6 +1096,102 @@ server.registerTool(
       await fsp.writeFile(p, f.content);
     }
     return { dir, toolUrl: c.url, entryPoint: c.entryPoint, files: c.files.map((f) => f.path) };
+  }),
+);
+
+server.registerTool(
+  'flow_doctor',
+  {
+    title: 'Teşhis',
+    description: 'flow-mcp\'nin bütün katmanlarını kontrol eder: hub, eklenti bağlantısı ve sürümü, çalışma sekmesi, Flow sayfası, kök enjektör, içerik imzaları (üretim, kütüphane, düzenleme, hesap, proje, hata, ajan), hesap/kredi ve güncelleme. Her başarısız madde için docs/REPAIR.md bölümünü söyler. Bir şey bozulduğunda ilk çağrılacak araç.',
+    inputSchema: { open_tool: z.boolean().optional().describe('Üretim imzalarını da görmek için gerekirse çalışma sekmesinde aracı aç (varsayılan true).') },
+  },
+  wrap(async ({ open_tool = true }) => {
+    const checks = [];
+    const add = (name, ok, detail, fix) => checks.push({ check: name, ok: !!ok, ...(detail !== undefined ? { detail } : {}), ...(ok ? {} : { fix }) });
+    const hub = mode === 'peer' ? await ext('hubStatus', {}, 5000).catch((e) => ({ error: e.message })) : hubStatus();
+    add('node', Number(process.versions.node.split('.')[0]) >= 20, process.versions.node, 'Node 20+ kur (docs/INSTALL.md).');
+    add('hub', !!hub && !hub.error, { mode, port: PORT }, 'REPAIR.md#1-hub-ve-eklenti');
+    add('extension', hub && hub.extensionConnected, hub && hub.extensionVersion, 'Chrome açık mı, eklenti yüklü mü? REPAIR.md#1-hub-ve-eklenti');
+    if (!(hub && hub.extensionConnected)) return { ok: false, checks, guide: path.join(REPO_DIR, 'docs/REPAIR.md') };
+    add('version', hub.extensionVersion === VERSION, { server: VERSION, extension: hub.extensionVersion }, 'flow_reload_extension çağır; olmazsa chrome://extensions içinde eklentiyi yenile. REPAIR.md#2-surum-uyumsuzlugu');
+    let page = null;
+    try { await ensureFlowPage(); page = true; } catch (e) { page = false; add('flow_page', false, e.message, 'REPAIR.md#1-hub-ve-eklenti'); }
+    if (page && open_tool) { try { await ensureApplet(); } catch (e) { add('workspace', false, e.message, 'REPAIR.md#5-calisma-alani'); } }
+    let sig = null;
+    if (page) { try { sig = await bridge('signatures', {}, 60000); } catch (e) { add('signatures', false, e.message, 'REPAIR.md#3-imzalar'); } }
+    if (sig) {
+      add('page_init', sig.init === 'ok', sig.init, 'Flow kaynağı okunamadı ya da namespace değişti: REPAIR.md#3-imzalar');
+      add('injector', !!sig.injector, sig.injector || 'yok', 'Enjeksiyon kancası tutmadı: REPAIR.md#4-kok-enjektor');
+      const groups = ['generation', 'store', 'library', 'edit', 'account', 'projects', 'errors'];
+      for (const g of groups) {
+        const v = sig[g] || {};
+        const missing = Object.entries(v).filter(([k, x]) => x === false).map(([k]) => k);
+        add(`signatures.${g}`, missing.length === 0, missing.length ? { missing, ...(v.note ? { note: v.note } : {}) } : 'tamam', `REPAIR.md#3-imzalar (${g}: ${missing.join(', ')})`);
+      }
+      add('applet', sig.applet, sig.page, 'Araç açık değil: REPAIR.md#5-calisma-alani');
+      add('agent', sig.agent, sig.agentNote, 'REPAIR.md#3-imzalar (agent)');
+    }
+    try {
+      const acc = await bridge('account', {}, 30000);
+      add('account', !!acc.email && !!acc.credits, { authuser: acc.authuser, credits: acc.credits || null, errors: [acc.profileError, acc.creditsError].filter(Boolean) }, 'REPAIR.md#3-imzalar (account)');
+    } catch (e) { add('account', false, e.message, 'REPAIR.md#3-imzalar (account)'); }
+    const up = await upstreamVersion().catch((e) => ({ error: e.message }));
+    updateInfo = up.error ? updateInfo : up;
+    add('update', !up.updateAvailable, up.error ? up.error : { local: up.local, remote: up.remote, behind: up.behind, dirty: up.dirty }, 'flow_update apply (REPAIR.md#7-guncelleme)');
+    const failed = checks.filter((c) => !c.ok);
+    return { ok: failed.length === 0, failed: failed.map((c) => c.check), checks, guide: path.join(REPO_DIR, 'docs/REPAIR.md') };
+  }),
+);
+
+server.registerTool(
+  'flow_update',
+  {
+    title: 'Sürüm kontrolü ve güncelleme',
+    description: `Yerel flow-mcp sürümünü ${UPSTREAM} ile karşılaştırır. action: check (varsayılan; yeni sürüm ve değişiklik listesi) | apply (yerel değişiklik yoksa git pull --ff-only, gerekirse npm install, eklentiyi yeniden yükler; sonra MCP sunucusu yeniden başlatılmalı).`,
+    inputSchema: { action: z.enum(['check', 'apply']).optional() },
+  },
+  wrap(async ({ action = 'check' }) => {
+    const u = await upstreamVersion();
+    updateInfo = u;
+    if (action === 'check') return { ...u, next: u.updateAvailable ? 'flow_update apply' : 'güncel' };
+    if (!u.git) throw new Error('Bu kurulum bir git deposu değil; docs/INSTALL.md#guncelleme adımlarını elle uygula.');
+    if (u.dirty) throw new Error('Yerel değişiklik var; önce commit/stash et (güncelleme bunları ezmez).');
+    if (u.branch !== 'main') throw new Error(`Şu an ${u.branch} dalındasın; güncelleme yalnız main dalında otomatik yapılır.`);
+    if (!u.behind) return { ...u, applied: false, note: 'Zaten güncel.' };
+    const before = (await run('git', ['rev-parse', 'HEAD'])).stdout;
+    const pull = await run('git', ['pull', '--ff-only', 'origin', 'main'], { timeout: 120000 });
+    if (!pull.ok) throw new Error('git pull başarısız: ' + (pull.stderr || pull.stdout).slice(0, 400));
+    const changed = (await run('git', ['diff', '--name-only', before, 'HEAD'])).stdout.split('\n').filter(Boolean);
+    let npm = null;
+    if (changed.some((f) => f === 'package.json' || f === 'package-lock.json')) npm = await run('npm', ['install', '--no-audit', '--no-fund'], { timeout: 300000 });
+    let reload = null;
+    if (changed.some((f) => f.startsWith('extension/'))) reload = await ext('reload', {}, 10000).catch((e) => ({ error: e.message }));
+    const newPkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'));
+    return {
+      applied: true, from: VERSION, to: newPkg.version, changed,
+      npm: npm ? { ok: npm.ok, tail: (npm.stderr || npm.stdout).slice(-300) } : 'gerekmedi',
+      extension: reload ? (reload.error ? { error: reload.error } : 'yeniden yüklendi') : 'değişmedi',
+      next: 'Bu MCP sunucusu eski kodla çalışıyor: istemcide yeniden başlat (Claude Code: /mcp → flow → reconnect, ya da oturumu yeniden aç). Sonra flow_doctor.',
+    };
+  }),
+);
+
+server.registerTool(
+  'flow_dump_source',
+  {
+    title: "Flow'un güncel kaynağını kaydet",
+    description: "Onarım için: açık Flow sayfasının yüklediği JS paketlerini tek dosyaya yazar (varsayılan captures/host.js). İmzaları yeniden bulmak için docs/REPAIR.md'deki işaret metinleri bu dosyada aranır.",
+    inputSchema: { out: z.string().optional().describe('Dosya yolu (varsayılan <repo>/captures/host.js)'), open_tool: z.boolean().optional().describe('Üretim modülü de yüklensin diye önce aracı aç (varsayılan true).') },
+  },
+  wrap(async ({ out, open_tool = true }) => {
+    if (open_tool) await ensureApplet().catch(() => ensureFlowPage());
+    else await ensureFlowPage();
+    const r = await bridge('source', {}, 120000);
+    const file = out || path.join(REPO_DIR, 'captures', 'host.js');
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await fsp.writeFile(file, r.source);
+    return { file, bytes: r.length, page: r.url.replace(/[0-9a-f-]{36}/g, '<id>') };
   }),
 );
 
