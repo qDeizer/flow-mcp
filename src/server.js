@@ -390,15 +390,15 @@ server.registerTool(
   'flow_library',
   {
     title: 'Kütüphane işlemleri',
-    description: "Flow projesindeki öğeleri listeler ve yönetir; arayüzün kullandığı depodan gider (DOM yok). action: list | rename | favorite | move | trash | restore | create_character | add_character_reference | create_scene | add_to_scene | upscale (yükseltilmiş kopyayı dosyaya yazar) | trim_video | crop (oranla, 0–1) | save_frame (videodan kare → görsel) | set_project_cover | raw. id: öğe kimliği ya da mediaId. move için collection_id (kimlik ya da koleksiyon adı; boş = köke). Bu sayfa oturumunda önce bir üretim yapılmış olmalı (görsel 0 kredi).",
+    description: "Flow projesindeki öğeleri listeler ve yönetir; arayüzün kullandığı depodan gider (DOM yok). action: list | rename | favorite | move | trash | restore | create_character | add_character_reference | create_scene | add_to_scene | upscale (yükseltilmiş kopyayı dosyaya yazar) | upscale_video (kredi harcar; yeni videoyu dosyaya yazar) | trim_video | crop (oranla, 0–1) | save_frame (videodan kare → görsel) | set_project_cover | raw. id: öğe kimliği ya da mediaId. move için collection_id (kimlik ya da koleksiyon adı; boş = köke). Bu sayfa oturumunda önce bir üretim yapılmış olmalı (görsel 0 kredi).",
     inputSchema: {
-      action: z.enum(['list', 'rename', 'favorite', 'move', 'trash', 'restore', 'create_character', 'add_character_reference', 'create_scene', 'add_to_scene', 'upscale', 'trim_video', 'crop', 'save_frame', 'set_project_cover', 'raw']),
+      action: z.enum(['list', 'rename', 'favorite', 'move', 'trash', 'restore', 'create_character', 'add_character_reference', 'create_scene', 'add_to_scene', 'upscale', 'upscale_video', 'trim_video', 'crop', 'save_frame', 'set_project_cover', 'raw']),
       top: z.number().optional().describe('crop: üst kenar 0–1'),
       left: z.number().optional().describe('crop: sol kenar 0–1'),
       bottom: z.number().optional().describe('crop: alt kenar 0–1 (varsayılan 1)'),
       right: z.number().optional().describe('crop: sağ kenar 0–1 (varsayılan 1)'),
       seconds: z.number().optional().describe('save_frame: videodaki saniye'),
-      resolution: z.enum(['2k', '4k']).optional().describe('upscale için (4k aboneliğe bağlı; yoksa Flow reddeder).'),
+      resolution: z.enum(['2k', '4k', '1080p']).optional().describe('upscale: 2k | 4k (4k aboneliğe bağlı). upscale_video: 1080p | 4k (kredi harcar, doğrulanmadı).'),
       start: z.number().optional().describe('trim_video için başlangıç saniyesi (null = baştan).'),
       end: z.number().optional().describe('trim_video için bitiş saniyesi (null = sona kadar).'),
       out_dir: outDirArg,
@@ -420,6 +420,11 @@ server.registerTool(
     const { action, out_dir, ...rest } = a;
     if (!['list', 'create_character', 'create_scene', 'raw'].includes(action) && !rest.id) throw new Error('id gerekli');
     const r = await bridge('library', { type: action, payload: rest }, action === 'upscale' ? 180000 : 60000);
+    if (action === 'upscale_video' && r.outputs) {
+      const files = [];
+      for (const o of r.outputs) if (o.mediaId) files.push(await materialize({ mediaId: o.mediaId }, { label: `upscaled-${r.resolution}`, outDir: out_dir, waitMs: 1200000 }).catch((e) => ({ mediaId: o.mediaId, error: e.message })));
+      return { ...r, files };
+    }
     if (action === 'upscale' && r.base64) {
       const f = await writeMedia({ base64: r.base64 }, { label: `upscaled-${r.resolution}`, mediaId: r.mediaId, outDir: out_dir });
       return { mediaId: r.mediaId, resolution: r.resolution, ...f };

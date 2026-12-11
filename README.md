@@ -163,7 +163,7 @@ Ajanın kendi araçları (kamera kontrollü video, uzatma, ses, storyboard vb.) 
 | `save_frame` | `save_video_frame` (video, saniye) | Omni videosunun 3. saniyesi → 1280×720 görsel |
 | `set_project_cover` | Proje deposu `set_project_thumbnail` + kullanıcı seçimi bayrağı | Ana sayfadaki proje kartı balon görseline geçti |
 
-Video yükseltme (`UPSAMPLE_VIDEO`) kredi harcadığı için eklenmedi; ajandan istenebilir.
+| `upscale_video` 1080p/4k | `_.Tid(<yükseltme servisi>, {oa, mC: mediaId, M8: <medya kaydı>, Io})`. İmza canlı kodda doğrulandı (`Tid`, `Nc.Qg`) | **Doğrulanmadı**: kredi harcadığı için çalıştırılmadı |
 
 **Krediler (arayüzde görünen)**
 - Görsel: 0

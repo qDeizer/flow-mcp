@@ -172,6 +172,8 @@
           if (cm && typeof ns[cm[1]] === 'function') st.upscale = { cls: ns[cm[1]], prop: pm[1] };
         }
       }
+      const uv = src.match(/var m=yield a\.([\w$]+)\.([\w$]+)\(c\)\}catch\(v\)\{_\.SN\(a,\{error:v,zx:"Failed to upsample video"[\s\S]{0,2500}?_\.([\w$]+)\(a\.([\w$]+),\{oa:k,mC:c,M8:m,Io:f,Kl:g\}\)/);
+      if (uv && typeof ns[uv[3]] === 'function') st.upscaleVideo = { mediaSvc: uv[1], mediaFn: uv[2], run: ns[uv[3]], svc: uv[4] };
       const tr = src.match(/c=_\.[\w$]+\(a,b\.mediaId\);var d=c\.[\w$]+;b\.([\w$]+)!==void 0&&\(d=b\.\1===null\?void 0:b\.\1\);var e=c\.[\w$]+;b\.([\w$]+)!==void 0/);
       if (tr) st.trim = { start: tr[1], end: tr[2] };
       const th = src.match(/a\.([\w$]+)\.mutate\(\{type:"set_project_thumbnail",([\w$]+):\(f=[\w$]+\(b\)\)!=null\?f:"",([\w$]+):!1\}\)/);
@@ -362,6 +364,29 @@
       w(r, 0);
       if (!b64) throw new Error('UPSCALE: yanıtta görsel yok');
       return { mediaId, resolution: args.resolution || '2k', base64: b64 };
+    }
+    if (action === 'upscale_video') {
+      // Credits are charged by Flow. Not verified end to end (would spend credits).
+      const V = deep.state.upscaleVideo, U = deep.state.upscale;
+      if (!V || !U) throw new Error('DEEP_UNAVAILABLE: video yükseltme imzası bulunamadı');
+      const injKey = Object.keys(H).find((k) => { try { return H[k] && typeof H[k].get === 'function' && H[k].get(H.constructor) === H; } catch { return false; } });
+      const D = H[injKey].get(U.cls);
+      const t = findTile(args.id);
+      const mediaId = t ? t.primaryMediaId : args.id;
+      const IO = { '1080p': 2, '4k': 3 };
+      const io = IO[args.resolution || '1080p'];
+      if (!io) throw new Error('resolution 1080p ya da 4k olmalı');
+      const media = await D[V.mediaSvc][V.mediaFn](mediaId);
+      let res;
+      try {
+        res = await V.run(D[V.svc], { oa: location.pathname.split('/')[2], mC: mediaId, M8: media, Io: io, Kl: undefined });
+      } catch (e) {
+        const detail = JSON.stringify(e && (e.status || e.details || e.cause) || '').slice(0, 300);
+        if (/ACCESS_DENIED/.test(detail)) throw new Error(`UPSCALE_DENIED: ${args.resolution || '1080p'} video yükseltme bu abonelikte kapalı.`);
+        throw new Error('UPSCALE_VIDEO: ' + String(e) + ' ' + detail);
+      }
+      const out = (Array.isArray(res) ? res : [res]).map((x) => { const v = x && Object.values(x); const id = v && v.find((y) => typeof y === 'string' && /^[0-9a-f-]{36}$/.test(y)); const status = v && v.find((y) => typeof y === 'string' && /^(success|failed|canceled|scheduled|pending)$/.test(y)); return { mediaId: id || null, status: status || null }; });
+      return { sourceMediaId: mediaId, resolution: args.resolution || '1080p', outputs: out };
     }
     if (action === 'trim_video') {
       const T = deep.state.trim;
