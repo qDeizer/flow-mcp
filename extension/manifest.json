@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Flow MCP Bridge",
+  "version": "0.2.0",
+  "description": "Google Flow araçlarının flow-sdk köprüsünü yerel MCP sunucusuna bağlar.",
+  "permissions": ["tabs", "alarms", "storage"],
+  "host_permissions": ["https://flow.google.com/*", "http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://flow.google.com/*"],
+      "js": ["main.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://flow.google.com/*"],
+      "js": ["relay.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
