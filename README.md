@@ -54,6 +54,7 @@ Codex, Claude Desktop ve diğer istemciler, ortam değişkenleri, güncelleme, k
 - **[docs/REPAIR.md](docs/REPAIR.md):** Onarım rehberi. Katmanlar, `flow_doctor` maddeleri, bütün içerik imzaları ve çapaları, test listesi.
 - **Sunucu talimatı:** MCP bağlanınca istemciye kısa bir talimat da gider (kullanım, hata, onarım ve güncelleme yolu).
 - **Sürüm:** `package.json` ve `extension/manifest.json` aynı sürümü taşır. `flow_update` bunu `origin/main` ile karşılaştırır. Değişiklikler: [CHANGELOG.md](CHANGELOG.md).
+- **Yapılacaklar:** [TODO.md](TODO.md) (Chrome kapalıyken otomatik başlatma, headless denemesi).
 
 ## Araçlar
 
@@ -226,7 +227,7 @@ Projedeki görsel, video ya da karakter, yükleme yapmadan kimliğiyle mesaja ek
 
 ## Sınırlar
 
-- Chrome açık olmalı ve eklenti yüklü olmalı. Gerekli Flow sayfasını MCP gizli çalışma penceresinde kendisi açar.
+- Chrome açık olmalı ve eklenti yüklü olmalı (kapalıysa otomatik başlatma henüz yok, bkz. [TODO.md](TODO.md)). Gerekli Flow sayfasını MCP gizli çalışma penceresinde kendisi açar.
 - Hesapta en az bir Flow aracı (applet) olmalı; üretim isteği bir aracın köprüsünden geçer.
 - Bu, Google'ın resmî bir dış API'si değil. Kendi oturumunla, Flow'un kendi araçlarının kullandığı yol üzerinden yapılan bir otomasyon. Google SDK protokolünü değiştirirse `main.js` güncellenmelidir. Derin katmanın imzaları tutmazsa yalnız 2k/x2–x4/düşünme kaybolur; normal üretim sürer. Protokol sürümlü ve araçlarla geriye uyumlu tutulduğu için bu düşük olasılık.
 - Medya seçici, kamera ve mikrofon gibi kullanıcı etkileşimi isteyen istekler MCP'de anlamlı değil.
