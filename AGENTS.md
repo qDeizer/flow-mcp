@@ -6,8 +6,8 @@ Bu depo, Google Flow'u (flow.google.com) AI ajanlarına MCP olarak açar. Bütü
 
 - **Sunucu talimatı.** MCP bağlanınca kısa bir talimat da gelir. Ayrıntısı bu dosyada.
 - **Çıktılar.** Dosyaya yazılır, yolu döner; base64 sohbete gelmez. Referans olarak `mediaId` ya da yerel dosya yolu verilebilir. Projede zaten olan bir görseli yeniden yükleme, `mediaId`'sini ver.
-- **Sayfa açma.** Gerekli Flow sayfasını MCP kendisi açar. Kendi çalışma sekmesini kullanır: simge durumundaki ayrı bir pencere. Kullanıcının sekmelerini gezdirme, `flow_open`'ı yalnız gerçekten gerekirse kullan.
-- **Proje.** `flow_projects`: `list`, `create`, `open`, `current`, `tools`. Üretimler seçili projeye gider.
+- **Sayfa açma.** MCP yalnızca tek bir `https://flow.google.com/` çalışma sekmesi kullanır (simge durumundaki ayrı pencere). `/project/.../tool/...` adresine hiç gitmez, senin sekmelerine dokunmaz; `flow_open` genelde gerekmez.
+- **Proje ve paralellik.** `flow_projects`: `list`, `create`, `open`, `current`, `tools`. Tüm üretim, yükleme, indirme, koleksiyon, kütüphane ve ajan araçları isteğe bağlı `project_id` alır; farklı projelerde paralel istekler sekme yönlendirmeden aynı anda çalışabilir. `project_id` verilmezse seçili proje (`flow_projects open`) kullanılır.
 - **Hesap ve kredi.** `flow_account`: `info`, `accounts`, `switch`, `add`.
   - Kredi harcayan işten önce gerekirse `info` ile krediye bak. Video üretimi ve video yükseltme kredi harcar.
   - Hesap değiştirmek kullanıcının kararıdır, kendiliğinden yapma.
@@ -77,9 +77,9 @@ Depo: `https://github.com/qDeizer/flow-mcp`, ana dal `main`.
 
 | Dosya | İçerik |
 |---|---|
-| `src/server.js` | MCP araçları, hub/peer, çalışma alanı (`ensureApplet`, `openTool`, `listTools`), hata biçimi (`fail`), sürüm (`upstreamVersion`), `flow_doctor`, `flow_update` |
-| `extension/main.js` | Sayfa içi köprü: enjektör kancası (en üstte), `deepInit` (bütün imzalar), `library`, `account`, `projects`, `agentAsk`, hata yakalama (`installErrorHooks`, `decorateError`, `typedFrom`), `signatureReport` |
-| `extension/background.js` | WebSocket, sekme seçimi (`pickTab`), çalışma penceresi (`openWorker`), hesap listesi (`accounts`), kendini yeniden yükleme |
+| `src/server.js` | MCP araçları, hub/peer, çalışma alanı (`ensureFlowPage`, `resolveProjectId`), doğrudan medya indirme (`fetchMediaBuffer`), hata biçimi (`fail`), sürüm (`upstreamVersion`), `flow_doctor`, `flow_update` |
+| `extension/main.js` | Sayfa içi doğrudan servis köprüsü: kök enjektör kancası (`document_start`), bellekte modül yükleyici (`ensureModules`), içerik imzaları (`deepInit`), doğrudan üretim/yükleme/indirme/koleksiyon/kütüphane/ajan/hesap/proje servisleri, hata yakalama, `signatureReport` |
+| `extension/background.js` | WebSocket, sekme seçimi (`pickTab`), çalışma penceresi (`openWorker`), sekme kapanışında bekleyen istek temizliği, hesap listesi (`accounts`), kendini yeniden yükleme |
 | `extension/relay.js` | Sayfa ↔ eklenti aktarıcısı |
 | `test/client.mjs` | Komut satırından MCP araç çağrısı: `WAIT_MS=8000 node test/client.mjs <araç> '<json>' …` |
 | `docs/` | Kurulum ve onarım rehberleri |

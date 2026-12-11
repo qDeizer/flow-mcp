@@ -1,14 +1,17 @@
 #!/usr/bin/env node
-// flow-mcp — exposes Google Flow's applet SDK (flow-sdk) to AI agents over MCP.
+// flow-mcp — exposes Google Flow (flow.google.com) to AI agents over MCP.
 //
-// Flow tools talk to the Flow host page through a stable message protocol
-// ({type: 'FLOW_*', id, payload} → {type: 'FLOW_RESPONSE', id, payload|error}).
-// The "Flow MCP Bridge" Chrome extension injects into that protocol on
-// flow.google.com, so every call runs in the user's own signed-in session and
-// subscription. This process is the MCP server (stdio) and a small local
-// WebSocket hub on 127.0.0.1:17345 the extension connects to. If another
-// flow-mcp instance already owns the hub, this one joins it as a peer, so
-// several agents can share one browser.
+// Direct-service architecture (0.4+):
+// The "Flow MCP Bridge" Chrome extension hooks Flow's Angular root injector on
+// https://flow.google.com/, loads Flow's lazy route modules in-memory, and calls
+// Flow's own services directly (passing projectId per request). No /tool/ applet
+// tab is ever opened, no DOM is touched, and concurrent calls across multiple
+// projects run on a single quiet Flow tab.
+//
+// This process is the MCP server (stdio) and a local WebSocket hub on
+// 127.0.0.1:17345 that the extension connects to. If another flow-mcp instance
+// already owns the hub, this one joins it as a peer so several agents share one
+// browser.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -78,19 +81,13 @@ function startHub() {
       const isPeer = req.url === `/peer?token=${TOKEN}`;
       if (!isExt && !isPeer) return sock.close(4003, 'forbidden');
       if (isExt) {
-        // Keep older extension sockets open (closing them makes the worker reconnect in a loop);
-        // the newest one is used for new requests, replies are matched by id on any socket.
         extSocket = sock;
         extSockets.add(sock);
         log(`extension connected (${origin}), open: ${extSockets.size}`);
       }
       sock.on('message', (raw) => {
         let msg;
-        try {
-          msg = JSON.parse(raw);
-        } catch {
-          return;
-        }
+        try { msg = JSON.parse(raw); } catch { return; }
         if (isExt) {
           if (msg.kind === 'hello') {
             extVersion = msg.version;
@@ -104,7 +101,7 @@ function startHub() {
           }
           return;
         }
-        // peer request → forward to extension
+        // peer request -> forward to extension
         if (msg.op === 'hubStatus') {
           return sock.send(JSON.stringify({ id: msg.id, ok: true, result: hubStatus() }));
         }
@@ -137,9 +134,7 @@ function startPeer() {
     });
     sock.once('error', reject);
     sock.on('message', (raw) => {
-      try {
-        settle(JSON.parse(raw));
-      } catch {}
+      try { settle(JSON.parse(raw)); } catch {}
     });
     sock.on('close', () => {
       peerSocket = null;
@@ -159,7 +154,7 @@ async function connectTransport() {
 }
 
 const EXT_MISSING =
-  'EXTENSION_NOT_CONNECTED: "Flow MCP Bridge" eklentisi bağlı değil. Chrome açık mı, eklenti yüklü mü, bir flow.google.com sekmesi var mı?';
+  'EXTENSION_NOT_CONNECTED: "Flow MCP Bridge" eklentisi bağlı değil. Chrome açık mı, eklenti yüklü mü?';
 
 function hubStatus() {
   return { mode, extensionConnected: !!(extSocket && extSocket.readyState === WebSocket.OPEN), extensionVersion: extVersion };
@@ -186,14 +181,22 @@ function ext(op, fields = {}, timeoutMs = 30000) {
 const bridge = (bridgeOp, extra = {}, timeoutMs = 30000) => ext('bridge', { bridgeOp, ...extra, timeoutMs }, timeoutMs);
 
 // ------------------------------------------------------------ workspace state
-// Which account / project / tool the hidden worker tab uses. Nothing is tied to
-// one hardcoded link: the project and tool are picked (or created) on demand.
+// Default account and project only (no toolId, no hardcoded URL). Every tool
+// also accepts an explicit project_id so concurrent calls across multiple
+// projects work on the same single https://flow.google.com/ tab.
 const STATE_FILE = path.join(HOME_DIR, 'state.json');
 function loadState() {
-  try { return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch { return {}; }
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (raw && 'toolId' in raw) delete raw.toolId;
+    return raw || {};
+  } catch {
+    return {};
+  }
 }
 function saveState(patch) {
   const next = { ...loadState(), ...patch };
+  delete next.toolId;
   try { fs.mkdirSync(HOME_DIR, { recursive: true }); fs.writeFileSync(STATE_FILE, JSON.stringify(next, null, 2)); } catch {}
   return next;
 }
@@ -204,119 +207,73 @@ function withAuth(url) {
   u.searchParams.set('authuser', String(au));
   return u.toString();
 }
-const sameTarget = (a, b) => (a || '').split('?')[0] === (b || '').split('?')[0];
 
-/** Make sure some Flow page is bridged (the worker opens the home page if none is). */
-async function ensureFlowPage() {
-  const s = await bridge('status', {}, 5000).catch(() => null);
-  if (s) return s;
-  await ext('navigate', { url: withAuth('https://flow.google.com/') }, 40000);
-  for (let i = 0; i < 40; i++) {
-    const t = await bridge('status', {}, 5000).catch(() => null);
-    if (t) return t;
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error('NO_FLOW_TAB: Flow sayfası açılamadı (Chrome açık mı, eklenti yüklü mü?).');
-}
-
-async function openTool(projectId, toolId) {
-  const url = withAuth(`https://flow.google.com/project/${projectId}/tool/${toolId}`);
-  const r = await ext('navigate', { url }, 40000);
-  // Flow may redirect: /u/N/ instead of ?authuser=N, or a template tool opened
-  // as the account's own copy under a new id. Accept any tool of this project
-  // and remember the id that actually opened.
-  const inProject = (u) => new RegExp(`/project/${projectId}/tool/([0-9a-f-]{36})`).exec(u || '');
-  for (let i = 0; i < 60; i++) {
-    const s = await bridge('status', { tabId: r.tabId }, 5000).catch(() => null);
-    const m = s && s.hasApplet && inProject(s.appletUrl);
-    if (m) {
-      if (m[1] !== toolId) saveState({ projectId, toolId: m[1] });
-      return { ...r, url: s.appletUrl, toolId: m[1], bridge: s };
-    }
-    await new Promise((res) => setTimeout(res, 500));
-  }
-  throw new Error(`NO_APPLET: araç açılmadı (${url}).`);
-}
-
-/** Tools (applets) of the account. Their module loads on project pages, so the
- *  worker opens one if the current page (e.g. the home page) lacks it. */
-async function listTools(projectHint) {
-  try {
-    return await pageOp('projects', { type: 'tools', payload: {} }, 30000);
-  } catch (e) {
-    if (!/DEEP_UNAVAILABLE/.test(String(e.message))) throw e;
-    let pid = projectHint || loadState().projectId;
-    if (!pid) {
-      const p = await pageOp('projects', { type: 'list', payload: {} }, 30000);
-      pid = p.projects && p.projects[0] && p.projects[0].id;
-    }
-    if (!pid) throw e;
-    const r = await ext('navigate', { url: withAuth(`https://flow.google.com/project/${pid}`) }, 40000);
-    for (let i = 0; i < 40; i++) {
-      try { return await bridge('projects', { type: 'tools', payload: {} }, 30000); } catch (e2) { if (!/DEEP_UNAVAILABLE|NO_FLOW_TAB|NO_INJECTOR/.test(String(e2.message))) throw e2; }
-      await new Promise((res) => setTimeout(res, 750));
-    }
-    throw e;
-  }
-}
-
-let ensuring = null;
-/** Open the saved (or first available) project and tool in the hidden worker tab. */
-function ensureApplet() {
-  if (ensuring) return ensuring;
-  ensuring = (async () => {
+let ensuringPage = null;
+/**
+ * Make sure a Flow root page (https://flow.google.com/) is bridged on the
+ * selected account. Never navigates to /project/<id> or /tool/<toolId>.
+ */
+function ensureFlowPage() {
+  if (ensuringPage) return ensuringPage;
+  ensuringPage = (async () => {
+    const wantAu = String(loadState().authuser ?? 0);
     const s = await bridge('status', {}, 5000).catch(() => null);
-    if (s && s.hasApplet) return s;
-    const st = loadState();
-    let projectId = st.projectId || process.env.FLOW_MCP_PROJECT_ID;
-    let toolId = st.toolId || process.env.FLOW_MCP_TOOL_ID;
-    if (!projectId || !toolId) {
-      await ensureFlowPage();
-      // Project first: the tool list loads on project pages.
-      if (!projectId) {
-        const p = await pageOp('projects', { type: 'list', payload: {} }, 30000);
-        projectId = p.projects && p.projects[0] && p.projects[0].id;
-        if (!projectId) projectId = (await pageOp('projects', { type: 'create', payload: { title: 'flow-mcp' } }, 30000)).id;
-        saveState({ projectId });
-      }
-      if (!toolId) {
-        const t = await listTools(projectId);
-        toolId = t.tools && t.tools[0] && t.tools[0].id;
-        if (!toolId) throw new Error('NO_TOOL: Bu hesapta hiç Flow aracı yok; Flow\'da bir araç ekle ya da flow_projects open ile tool_id ver.');
-      }
-      saveState({ projectId, toolId });
+    if (s && s.injector && (s.authuser == null || String(s.authuser) === wantAu)) return s;
+    await ext('navigate', { url: withAuth('https://flow.google.com/') }, 40000);
+    for (let i = 0; i < 40; i++) {
+      const t = await bridge('status', {}, 5000).catch(() => null);
+      if (t && t.injector && (t.authuser == null || String(t.authuser) === wantAu)) return t;
+      await new Promise((r) => setTimeout(r, 500));
     }
-    return openTool(projectId, toolId);
-  })().finally(() => { ensuring = null; });
-  return ensuring;
+    const last = await bridge('status', {}, 5000).catch(() => null);
+    if (last) return last;
+    throw new Error('NO_FLOW_TAB: Flow sayfası açılamadı (Chrome açık mı, eklenti yüklü mü?).');
+  })().finally(() => { ensuringPage = null; });
+  return ensuringPage;
 }
 
-async function flowCall(type, payload, timeoutMs, upgrade) {
-  const send = () => bridge('call', { type, payload, ...(upgrade ? { upgrade } : {}) }, timeoutMs);
-  try {
-    return await send();
-  } catch (e) {
-    if (!/NO_APPLET|NO_FLOW_TAB/.test(String(e.message))) throw e;
-    await ensureApplet();
-    return send();
-  }
-}
-/** Bridge ops that need a Flow page (any page) but no tool. */
-async function pageOp(op, extra, timeoutMs = 30000) {
+/** Run any direct-service operation on the Flow page (auto-opens https://flow.google.com/ if needed). */
+async function pageOp(op, extra = {}, timeoutMs = 30000) {
   try {
     return await bridge(op, extra, timeoutMs);
   } catch (e) {
-    if (!/NO_FLOW_TAB/.test(String(e.message))) throw e;
+    if (!/NO_FLOW_TAB|NO_INJECTOR/.test(String(e.message))) throw e;
     await ensureFlowPage();
     return bridge(op, extra, timeoutMs);
   }
+}
+
+let resolvingProject = null;
+/**
+ * Resolve target projectId without navigating Chrome:
+ * 1) Explicit project_id argument (does not mutate global state -> safe for concurrency).
+ * 2) Saved default projectId in ~/.flow-mcp/state.json or FLOW_MCP_PROJECT_ID.
+ * 3) First project in the account (or creates "flow-mcp" if account has none).
+ */
+async function resolveProjectId(explicitId) {
+  if (explicitId) return explicitId;
+  const st = loadState();
+  const saved = st.projectId || process.env.FLOW_MCP_PROJECT_ID;
+  if (saved) return saved;
+  if (resolvingProject) return resolvingProject;
+  resolvingProject = (async () => {
+    await ensureFlowPage();
+    const p = await pageOp('projects', { type: 'list', payload: {} }, 30000);
+    let pid = p.projects && p.projects[0] && p.projects[0].id;
+    if (!pid) pid = (await pageOp('projects', { type: 'create', payload: { title: 'flow-mcp' } }, 30000)).id;
+    if (!pid) throw new Error('NO_PROJECT: Proje bulunamadı ve oluşturulamadı.');
+    saveState({ projectId: pid });
+    return pid;
+  })().finally(() => { resolvingProject = null; });
+  return resolvingProject;
 }
 
 // ---------------------------------------------------------------- helpers
 
 const EXT_BY_MIME = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/svg+xml': 'svg',
-  'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a',
+  'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'application/mxf': 'mxf',
+  'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a',
 };
 const MIME_BY_EXT = Object.fromEntries(Object.entries(EXT_BY_MIME).map(([m, e]) => [e, m]));
 MIME_BY_EXT.jpeg = 'image/jpeg';
@@ -327,6 +284,16 @@ function sniffMime(b64, fallback = 'application/octet-stream') {
   if (b64.startsWith('UklGR')) return 'image/webp';
   if (b64.startsWith('R0lGOD')) return 'image/gif';
   if (b64.slice(4, 16).includes('ZnR5c')) return 'video/mp4';
+  return fallback;
+}
+
+function sniffBufMime(buf, fallback = 'application/octet-stream') {
+  if (!buf || buf.length < 12) return fallback;
+  if (buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG') return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buf.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  if (buf.toString('ascii', 4, 8) === 'ftyp') return 'video/mp4';
   return fallback;
 }
 
@@ -342,43 +309,50 @@ function slug(s, n = 40) {
   return (s || 'flow').toLowerCase().normalize('NFKD').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '').slice(0, n) || 'flow';
 }
 
-async function writeMedia({ base64, mimeType }, { label, mediaId, outDir }) {
-  const clean = stripDataUrl(base64);
-  const mime = mimeType || clean.mimeType || sniffMime(clean.base64);
+async function writeBuffer(buf, mimeType, { label, mediaId, outDir }) {
+  const mime = (mimeType && !/octet-stream/i.test(mimeType) ? mimeType : null) || sniffBufMime(buf);
   const dir = outDir || OUT_DIR;
   await fsp.mkdir(dir, { recursive: true });
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
   const file = path.join(dir, `${stamp}-${slug(label)}-${(mediaId || '').slice(0, 8) || 'x'}.${EXT_BY_MIME[mime] || 'bin'}`);
-  const buf = Buffer.from(clean.base64, 'base64');
   await fsp.writeFile(file, buf);
   const size = mime.startsWith('image/') ? imageSize(buf) : null;
   return { file, mimeType: mime, bytes: buf.length, ...(size || {}) };
+}
+
+async function writeMedia({ base64, mimeType }, opts) {
+  const clean = stripDataUrl(base64);
+  const mime = mimeType || clean.mimeType || sniffMime(clean.base64);
+  return writeBuffer(Buffer.from(clean.base64, 'base64'), mime, opts);
 }
 
 async function readLocalFile(p) {
   const abs = path.resolve(p.replace(/^~(?=$|\/)/, os.homedir()));
   const buf = await fsp.readFile(abs);
   const ext = path.extname(abs).slice(1).toLowerCase();
-  return { base64: buf.toString('base64'), mimeType: MIME_BY_EXT[ext] || sniffMime(buf.toString('base64', 0, 32)), name: path.basename(abs) };
+  return { base64: buf.toString('base64'), mimeType: MIME_BY_EXT[ext] || sniffBufMime(buf), name: path.basename(abs) };
 }
 
-/** Accept a mix of Flow media ids and local file paths; upload files (hidden) and return media ids. */
-async function toMediaIds(items, collectionId) {
+const looksLikeFile = (s) => typeof s === 'string' && (s.startsWith('/') || s.startsWith('~') || s.startsWith('./') || /\.(png|jpe?g|webp|gif|mp4|webm|wav|mp3|m4a)$/i.test(s));
+
+/** Accept a mix of Flow media ids and local file paths; upload local files (hidden) directly via Flow's upload service. */
+async function toMediaIds(items, { projectId, collectionId }) {
   if (!items || !items.length) return undefined;
   const ids = [];
   for (const it of items) {
     if (looksLikeFile(it)) {
       const f = await readLocalFile(it);
-      const r = await flowCall('FLOW_UPLOAD', { base64: f.base64, mimeType: f.mimeType, name: f.name, isHidden: true, collectionId }, 120000);
-      ids.push(r.id);
+      const r = await pageOp('upload', {
+        payload: { projectId, base64: f.base64, mimeType: f.mimeType, name: f.name, isHidden: true, collectionId },
+      }, 180000);
+      ids.push(r.mediaId || r.id);
     } else ids.push(it);
   }
   return ids;
 }
-const looksLikeFile = (s) => typeof s === 'string' && (s.startsWith('/') || s.startsWith('~') || s.startsWith('./') || /\.(png|jpe?g|webp|gif|mp4|webm|wav|mp3|m4a)$/i.test(s));
-const one = async (item, collectionId) => (item ? (await toMediaIds([item], collectionId))[0] : undefined);
+const one = async (item, ctx) => (item ? (await toMediaIds([item], ctx))[0] : undefined);
 
 /** Read pixel size from PNG/JPEG/WebP bytes (no dependencies). */
 function imageSize(buf) {
@@ -403,70 +377,55 @@ function imageSize(buf) {
   return null;
 }
 
-/** Persist a generate result (inline base64 or by media id) and return a compact description. */
-// Flow answers generate requests with a mediaId right away and keeps generating in
-// the background; FLOW_MEDIA_GET_BASE64 waits for the result (and fails if it failed).
 /**
- * Fetch a media file as base64. Some media (e.g. "<id>_upsampled") come back from the
- * base64 call as an HTML page; the signed content URL still serves the file.
+ * Wait for media readiness via Flow's MediaService and download the signed URL
+ * directly in Node (falls back to in-page fetch if needed). Avoids passing
+ * multi-megabyte base64 blobs over extension messaging.
  */
-async function fetchMedia(mediaId, waitMs = 180000) {
-  let media = await flowCall('FLOW_MEDIA_GET_BASE64', { mediaId }, waitMs).catch((e) => { if (String(e.message).includes('FLOW_ERROR ')) throw e; return null; });
-  const clean = media && media.base64 ? stripDataUrl(media.base64) : null;
-  const head = clean ? Buffer.from(clean.base64.slice(0, 64), 'base64').toString('latin1') : '';
-  if (clean && !/^\s*</.test(head) && !/html/i.test(media.mimeType || '')) return media;
-  const u = await flowCall('FLOW_MEDIA_GET_URL', { mediaId }, 60000);
-  const res = await fetch(u.url || u);
-  const type = res.headers.get('content-type') || '';
-  if (!res.ok || /html/i.test(type)) throw new Error(`MEDIA_NOT_READY: ${mediaId} henüz hazır değil (${res.status} ${type})`);
-  return { base64: Buffer.from(await res.arrayBuffer()).toString('base64'), mimeType: type.split(';')[0] };
-}
-
-async function materialize(result, { label, outDir, save = true, waitMs = 300000 }) {
-  const out = { mediaId: result.mediaId };
-  if (!save) return out;
-  let media = result.base64 ? { base64: result.base64, mimeType: result.mimeType } : null;
-  if (!media) media = await fetchMedia(result.mediaId, waitMs);
-  Object.assign(out, await writeMedia(media, { label, mediaId: result.mediaId, outDir }));
-  return out;
-}
-
-/** Materialize the main result plus any extra outputs the deep layer added (count > 1). */
-async function materializeAll(r, opts, requested = {}) {
-  const items = [await materialize(r, opts)];
-  for (const id of (r.deep && r.deep.extraMediaIds) || []) {
+async function fetchMediaBuffer(mediaId, { projectId, waitMs = 300000 } = {}) {
+  const r = await pageOp('getMedia', { payload: { mediaId, projectId, waitMs, needBase64: false } }, waitMs + 20000);
+  if (r && r.url) {
     try {
-      items.push(await materialize({ mediaId: id }, opts));
-    } catch (e) {
-      items.push({ mediaId: id, error: e.message });
-    }
+      const res = await fetch(r.url);
+      const ct = res.headers.get('content-type') || '';
+      if (res.ok && !/html/i.test(ct)) {
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > 0) return { buf, mimeType: ct.split(';')[0] };
+      }
+    } catch {}
   }
-  const out = items.length === 1 ? { ...items[0] } : { outputs: items };
-  if (r.deep) {
-    const d = r.deep;
-    out.path = d.used ? 'derin katman' : 'SDK (normal yol)';
-    if (d.applied) out.applied = d.applied;
-    if (!d.used && d.reason) out.fallbackReason = d.reason;
-  }
-  if (requested.resolution === '2k' && items[0].width) {
-    const long = Math.max(items[0].width, items[0].height);
-    out.resolutionCheck = long > 1500 ? `2K doğrulandı (${items[0].width}×${items[0].height})` : `2K istenmişti ama ${items[0].width}×${items[0].height} geldi; normal yola düşüldü`;
-  }
+  const fb = await pageOp('getMedia', { payload: { mediaId, projectId, waitMs: 60000, needBase64: true } }, 75000);
+  if (!fb || !fb.base64) throw new Error(`MEDIA_NOT_READY: ${mediaId} indirilemedi.`);
+  const clean = stripDataUrl(fb.base64);
+  return { buf: Buffer.from(clean.base64, 'base64'), mimeType: fb.mimeType || clean.mimeType || sniffMime(clean.base64) };
+}
+
+async function materialize(mediaId, { projectId, label, outDir, save = true, waitMs = 300000 }) {
+  const out = { mediaId };
+  if (!save) return out;
+  const { buf, mimeType } = await fetchMediaBuffer(mediaId, { projectId, waitMs });
+  Object.assign(out, await writeBuffer(buf, mimeType, { label, mediaId, outDir }));
   return out;
 }
 
-function imageUpgrade(a) {
-  const up = {};
-  if (a.resolution === '2k') up.resolution = '2k';
-  if (a.thinking) up.thinking = a.thinking;
-  if (a.count > 1) up.count = a.count;
-  return Object.keys(up).length ? up : undefined;
-}
-function videoUpgrade(a) {
-  const up = {};
-  if (a.resolution === '1080p' || a.resolution === '4k') up.resolution = a.resolution;
-  if (a.count > 1) up.count = a.count;
-  return Object.keys(up).length ? up : undefined;
+async function materializeMany(genRes, opts, requested = {}) {
+  const ids = (genRes.mediaIds && genRes.mediaIds.length) ? genRes.mediaIds : [genRes.mediaId];
+  const items = await Promise.all(ids.map((id) =>
+    materialize(id, { ...opts, projectId: genRes.projectId }).catch((e) => {
+      if (ids.length === 1) throw e;
+      return { mediaId: id, error: e.message };
+    }),
+  ));
+  const out = items.length === 1 ? { projectId: genRes.projectId, ...items[0] } : { projectId: genRes.projectId, outputs: items };
+  out.path = 'doğrudan servis';
+  if (genRes.applied && Object.keys(genRes.applied).length) out.applied = genRes.applied;
+  if (requested.resolution === '2k' && items[0] && items[0].width) {
+    const long = Math.max(items[0].width, items[0].height);
+    out.resolutionCheck = long > 1500
+      ? `2K doğrulandı (${items[0].width}×${items[0].height})`
+      : `2K istenmişti ama ${items[0].width}×${items[0].height} geldi`;
+  }
+  return out;
 }
 
 const ok = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] });
@@ -495,25 +454,22 @@ const fail = (e) => {
   return { content: [{ type: 'text', text: `Hata: ${e && e.message ? e.message : e}` }], isError: true };
 };
 const wrap = (fn) => async (args) => {
-  try {
-    return ok(await fn(args || {}));
-  } catch (e) {
-    return fail(e);
-  }
+  try { return ok(await fn(args || {})); } catch (e) { return fail(e); }
 };
 
 // ---------------------------------------------------------------- MCP tools
 
-const INSTRUCTIONS = `flow-mcp ${VERSION}: Google Flow (flow.google.com) kullanıcının kendi Chrome oturumu ve aboneliğiyle, DOM'a dokunmadan.
+const INSTRUCTIONS = `flow-mcp ${VERSION}: Google Flow (flow.google.com) kullanıcının kendi Chrome oturumu ve aboneliğiyle, DOM'a dokunmadan ve /tool/ sekmesi açmadan doğrudan Flow servisleri üzerinden çalışır.
 Kullanım:
 - Çıktılar dosyaya yazılır, yolu döner; base64 sohbete gelmez. Referanslar mediaId ya da yerel dosya yolu olabilir.
-- Gerekli Flow sayfasını MCP kendisi gizli bir çalışma penceresinde açar; flow_open genelde gerekmez. Proje: flow_projects (list/create/open). Hesap ve kredi: flow_account (info/accounts/switch/add).
-- Kredi harcayan işlemlerden önce gerekirse flow_account info ile krediyi kontrol et. Video üretimi ve video yükseltme kredi harcar.
+- MCP yalnız tek bir https://flow.google.com/ çalışma sekmesi kullanır (simge durumunda); /project/.../tool/... adresine asla gitmez.
+- Tüm üretim/kütüphane/ajan/yükleme araçları isteğe bağlı project_id alır; paralel istekler farklı projelerde sekme yönlendirmeden aynı anda çalışabilir. project_id verilmezse seçili proje (flow_projects open) kullanılır.
+- Hesap ve kredi: flow_account (info/accounts/switch/add). Kredi harcayan işten önce gerekirse info ile krediye bak (video üretimi ve video yükseltme kredi harcar).
 - Hatalar "Hata [kategori · KOD] …" biçiminde gelir (quota, plan, policy, busy, account, input, failed). policy reddini istemi değiştirmeden tekrarlama; busy ise bekleyip tekrar dene; quota/plan kullanıcıya bildirilir.
 Bozulursa:
-- Önce flow_doctor çağır: hangi katmanın (eklenti, sürüm, imza, enjektör, araç) kırıldığını ve düzeltme adımını söyler.
+- Önce flow_doctor çağır: hangi katmanın kırıldığını ve düzeltme adımını söyler.
 - Onarım rehberi: ${REPO_DIR}/docs/REPAIR.md. Kurulum: docs/INSTALL.md. Ajan kuralları: AGENTS.md.
-- Flow'un kodu değiştiyse flow_dump_source ile güncel kaynağı alıp imzayı yeniden bul; düzeltmeyi test edip ${UPSTREAM} deposuna PR olarak gönder (AGENTS.md'deki akış).
+- Flow'un kodu değiştiyse flow_dump_source ile güncel kaynağı alıp imzayı yeniden bul; düzeltmeyi test edip ${UPSTREAM} deposuna PR olarak gönder.
 Güncelleme: oturum başında ya da bir şey ters gidince flow_update check; yeni sürüm varsa flow_update apply, sonra MCP sunucusunu yeniden başlat.`;
 
 const server = new McpServer({ name: 'flow-mcp', version: VERSION }, { instructions: INSTRUCTIONS });
@@ -565,30 +521,39 @@ setTimeout(() => { upstreamVersion().then((u) => { updateInfo = u; if (u.updateA
 
 const CREDITS = ' Google Flow abonelik kredisi harcar.';
 const outDirArg = z.string().optional().describe(`Dosyanın yazılacağı klasör. Varsayılan: ${OUT_DIR}`);
+const projectIdArg = z.string().optional().describe('Hedef Flow proje kimliği. Verilmezse seçili proje kullanılır; Chrome sekmesi yönlendirilmez.');
 const mediaList = z.array(z.string()).optional().describe('Flow mediaId ya da yerel dosya yolu listesi; dosyalar gizli olarak yüklenir.');
 
 server.registerTool(
   'flow_status',
   {
     title: 'Flow köprü durumu',
-    description: 'Eklenti bağlantısını, açık Flow sekmelerini ve aktif aracı (applet) gösterir. Diğer araçlar hata verirse önce bunu çağır.',
+    description: 'Eklenti bağlantısını, açık Flow sekmelerini, kök enjektörü ve doğrudan servis durumunu gösterir. Diğer araçlar hata verirse önce bunu çağır.',
     inputSchema: {},
   },
   wrap(async () => {
     const hub = mode === 'peer' ? await ext('hubStatus', {}, 5000).catch((e) => ({ error: e.message })) : hubStatus();
-    if (!(hub.extensionConnected)) return { mode, hub, hint: EXT_MISSING };
+    if (!hub.extensionConnected) return { mode, hub, hint: EXT_MISSING };
     const tabs = await ext('tabs', {}, 10000);
     const bridgeStatus = await bridge('status', {}, 10000).catch((e) => ({ error: e.message }));
-    const deep = await bridge('deepStatus', {}, 20000).catch((e) => ({ ok: false, reason: e.message }));
+    const direct = await bridge('deepStatus', {}, 20000).catch((e) => ({ ok: false, reason: e.message }));
+    const st = loadState();
     return {
-      deepLayer: deep.ok ? { ok: true, dispatcher: deep.dispatcher, appletKey: deep.appletKey, thinkKey: deep.thinkKey } : { ok: false, reason: deep.reason || deep.error || 'eklenti eski sürüm (0.1): flow_reload_extension çağır' },
+      architecture: 'direct-service (no /tool/ applet required)',
+      directServices: direct,
+      workspace: { authuser: st.authuser ?? 0, projectId: st.projectId || null },
       mode,
       hub,
       tabs,
       bridge: bridgeStatus,
       outDir: OUT_DIR,
-      version: { server: VERSION, extension: hub.extensionVersion || null, match: !hub.extensionVersion || hub.extensionVersion === VERSION, update: updateInfo && updateInfo.updateAvailable ? { remote: updateInfo.remote, behind: updateInfo.behind } : null },
-      hint: bridgeStatus.hasApplet ? 'Hazır.' : 'Araç açık değil; ilk üretimde seçili (yoksa en son) proje ve ilk araç gizli çalışma sekmesinde kendiliğinden açılır.',
+      version: {
+        server: VERSION,
+        extension: hub.extensionVersion || null,
+        match: !hub.extensionVersion || hub.extensionVersion === VERSION,
+        update: updateInfo && updateInfo.updateAvailable ? { remote: updateInfo.remote, behind: updateInfo.behind } : null,
+      },
+      hint: direct.ok ? 'Hazır.' : 'Flow sayfası açık değilse ilk çağrıda https://flow.google.com/ gizli çalışma sekmesinde kendiliğinden açılır.',
     };
   }),
 );
@@ -597,7 +562,7 @@ server.registerTool(
   'flow_open',
   {
     title: 'Flow sayfası aç (gizli çalışma sekmesi)',
-    description: 'Verilen Flow adresini MCP\'nin kendi çalışma sekmesinde açar (simge durumundaki ayrı pencere; senin sekmelerine dokunmaz). Genelde gerekmez: üretim araçları gerekli projeyi ve aracı kendileri açar. focus:true pencereyi gösterir.',
+    description: 'Verilen Flow adresini MCP\'nin çalışma sekmesinde açar (simge durumundaki ayrı pencere; senin sekmelerine dokunmaz). Genelde gerekmez: tüm araçlar https://flow.google.com/ üzerinden doğrudan servislerle çalışır. focus:true pencereyi gösterir.',
     inputSchema: {
       url: z.string().describe('flow.google.com adresi'),
       focus: z.boolean().optional().describe('Çalışma penceresini öne getir (varsayılan false).'),
@@ -607,11 +572,11 @@ server.registerTool(
     if (!/^https:\/\/flow\.google\.com\//.test(url)) throw new Error('Yalnız https://flow.google.com/ adresleri.');
     const target = withAuth(url);
     const r = await ext('navigate', { url: target, focus: focus === true }, 40000);
-    const m = url.match(/\/project\/([0-9a-f-]{36})(?:\/tool\/([0-9a-f-]{36}))?/);
-    if (m && m[2]) saveState({ projectId: m[1], toolId: m[2] });
+    const m = url.match(/\/project\/([0-9a-f-]{36})/);
+    if (m) saveState({ projectId: m[1] });
     for (let i = 0; i < 40; i++) {
       const s = await bridge('status', { tabId: r.tabId }, 5000).catch(() => null);
-      if (s && (!m || !m[2] || (s.hasApplet && sameTarget(s.appletUrl, target)))) return { ...r, bridge: s };
+      if (s && s.injector) return { ...r, bridge: s };
       await new Promise((res) => setTimeout(res, 500));
     }
     return { ...r, warning: 'Sayfa açıldı ama köprü 20 sn içinde hazır olmadı; flow_status ile kontrol et.' };
@@ -622,14 +587,17 @@ server.registerTool(
   'flow_account',
   {
     title: 'Hesap ve kredi',
-    description: "Flow'da açık Google hesabını, kalan krediyi ve hesap işlemlerini yönetir (DOM yok). action: info (e-posta, ad, authuser, kredi: abonelik + ek) | accounts (Chrome'da oturum açık Google hesapları) | switch (account: e-posta ya da authuser sırası; çalışma sekmesi o hesaba geçer, proje/araç seçimi sıfırlanır) | add (Google hesap seçicisini görünür sekmede açar; giriş bilgilerini sen girersin).",
+    description: "Flow'da açık Google hesabını, kalan krediyi ve hesap işlemlerini yönetir (DOM yok). action: info (e-posta, ad, authuser, kredi: abonelik + ek) | accounts (Chrome'da oturum açık Google hesapları) | switch (account: e-posta ya da authuser sırası; çalışma sekmesi https://flow.google.com/?authuser=N adresine geçer, varsayılan proje sıfırlanır) | add (Google hesap seçicisini görünür sekmede açar; giriş bilgilerini sen girersin).",
     inputSchema: {
       action: z.enum(['info', 'accounts', 'switch', 'add']).optional().describe('Varsayılan info.'),
       account: z.union([z.string(), z.number()]).optional().describe('switch için e-posta ya da authuser sırası (0, 1, …).'),
     },
   },
   wrap(async ({ action = 'info', account }) => {
-    if (action === 'info') return pageOp('account', {}, 30000);
+    if (action === 'info') {
+      await ensureFlowPage();
+      return pageOp('account', {}, 30000);
+    }
     if (action === 'accounts') {
       const [list, cur] = await Promise.all([ext('accounts', {}, 20000), pageOp('account', {}, 30000).catch(() => null)]);
       return { current: cur ? { email: cur.email, authuser: cur.authuser } : null, accounts: list.accounts, ...(list.debug ? { debug: list.debug } : {}) };
@@ -645,10 +613,9 @@ server.registerTool(
         ? accounts.find((x) => x.authuser === Number(account))
         : accounts.find((x) => (x.email || '').toLowerCase() === String(account).toLowerCase());
       if (!hit) throw new Error(`ACCOUNT_NOT_FOUND: ${account} bu Chrome profilinde oturum açık değil. flow_account add ile ekle. Açık hesaplar: ${accounts.map((x) => x.email).join(', ') || '-'}`);
-      saveState({ authuser: hit.authuser, projectId: null, toolId: null });
+      saveState({ authuser: hit.authuser, projectId: null });
       await ext('navigate', { url: withAuth('https://flow.google.com/') }, 40000);
       let info = null;
-      // Wait until the new page's services are up (injector + credits), not just the email.
       for (let i = 0; i < 30; i++) {
         info = await bridge('account', {}, 15000).catch(() => null);
         if (info && info.email && info.injector && info.credits) break;
@@ -665,10 +632,11 @@ server.registerTool(
   'flow_errors',
   {
     title: 'Flow hata kataloğu',
-    description: "Flow'un kendi hata kodlarını (kredi/kota, abonelik, içerik politikası: telif, cinsel, tanınmış kişi, reşit olmayan; yoğunluk, girdi…) Flow'un kendi mesajlarıyla listeler ve bu sayfa oturumundaki son başarısız üretimleri gösterir. Araçların döndürdüğü hatalar aynı biçimde gelir: {code, category, message}. category: quota | plan | policy | busy | account | input | failed | other.",
+    description: "Flow'un kendi hata kodlarını Flow'un kendi mesajlarıyla listeler ve son başarısız üretimleri gösterir. category: quota | plan | policy | busy | account | input | failed | other.",
     inputSchema: { category: z.string().optional().describe('Yalnız bu kategoriyi listele.') },
   },
   wrap(async ({ category }) => {
+    await ensureFlowPage();
     const r = await pageOp('errors', {}, 30000);
     const catalog = (r.catalog || []).filter((x) => !category || x.category === category);
     return { count: catalog.length, catalog, recentFailures: r.failures, recentCodes: r.recent };
@@ -679,42 +647,36 @@ server.registerTool(
   'flow_projects',
   {
     title: 'Projeler ve araçlar',
-    description: "Flow projelerini ve araçlarını yönetir (DOM yok, Flow'un kendi sorguları). action: list (page_token ile sayfalı) | create (title; open:true ise hemen çalışma alanı yapar) | open (project_id, isteğe bağlı tool_id: bundan sonraki üretimler bu projeye gider) | current (seçili hesap/proje/araç) | tools (hesaptaki araçlar). Üretim araçları seçili proje yoksa en son projeyi ve ilk aracı kendileri açar.",
+    description: "Flow projelerini yönetir (DOM yok, sekme yönlendirme yok). action: list (page_token ile sayfalı) | create (title; open:true ise varsayılan proje yapar) | open (project_id: bundan sonraki varsayılan proje olur; Chrome'u yönlendirmez) | current (seçili hesap ve varsayılan proje) | tools (hesaptaki Flow araçlarını listeler, bilgi amaçlıdır — üretim için araç gerekmez).",
     inputSchema: {
       action: z.enum(['list', 'create', 'open', 'current', 'tools']),
       title: z.string().optional(),
       project_id: z.string().optional(),
-      tool_id: z.string().optional(),
       page_token: z.string().optional(),
-      open: z.boolean().optional().describe('create için: oluşturunca çalışma alanı yap.'),
+      open: z.boolean().optional().describe('create için: oluşturunca varsayılan proje yap (sekme yönlendirilmez).'),
     },
   },
   wrap(async (a) => {
     if (a.action === 'current') {
       const st = loadState();
       const w = await ext('worker', {}, 10000).catch(() => null);
-      return { authuser: st.authuser ?? 0, projectId: st.projectId || null, toolId: st.toolId || null, workerTab: w };
+      return { authuser: st.authuser ?? 0, projectId: st.projectId || null, workerTab: w };
     }
+    await ensureFlowPage();
     if (a.action === 'list') return pageOp('projects', { type: 'list', payload: { page_token: a.page_token } }, 30000);
-    if (a.action === 'tools') return listTools();
+    if (a.action === 'tools') return pageOp('projects', { type: 'tools', payload: {} }, 30000);
     if (a.action === 'create') {
       const r = await pageOp('projects', { type: 'create', payload: { title: a.title } }, 30000);
       if (a.open && r.id) {
-        const toolId = a.tool_id || loadState().toolId || ((await listTools(r.id)).tools[0] || {}).id;
-        if (!toolId) return { ...r, warning: 'Proje oluştu ama açacak araç yok.' };
-        saveState({ projectId: r.id, toolId });
-        const o = await openTool(r.id, toolId);
-        return { ...r, opened: { projectId: r.id, toolId, tabId: o.tabId } };
+        saveState({ projectId: r.id });
+        return { ...r, selected: true };
       }
       return r;
     }
     if (a.action === 'open') {
       if (!a.project_id) throw new Error('project_id gerekli');
-      const toolId = a.tool_id || loadState().toolId || ((await listTools(a.project_id)).tools[0] || {}).id;
-      if (!toolId) throw new Error('NO_TOOL: açacak araç yok; tool_id ver.');
-      saveState({ projectId: a.project_id, toolId });
-      const o = await openTool(a.project_id, toolId);
-      return { projectId: a.project_id, toolId: o.toolId || toolId, tabId: o.tabId, worker: o.worker };
+      saveState({ projectId: a.project_id });
+      return { projectId: a.project_id, selected: true, note: 'Varsayılan proje güncellendi; Chrome sekmesi yönlendirilmedi.' };
     }
     throw new Error('bilinmeyen action');
   }),
@@ -724,15 +686,16 @@ server.registerTool(
   'flow_library',
   {
     title: 'Kütüphane işlemleri',
-    description: "Flow projesindeki öğeleri listeler ve yönetir; arayüzün kullandığı depodan gider (DOM yok). action: list | rename | favorite | move | trash | restore | create_character | add_character_reference | create_scene | add_to_scene | upscale (yükseltilmiş kopyayı dosyaya yazar) | upscale_video (kredi harcar; yeni videoyu dosyaya yazar) | trim_video | crop (oranla, 0–1) | save_frame (videodan kare → görsel) | set_project_cover | raw. id: öğe kimliği ya da mediaId. move için collection_id (kimlik ya da koleksiyon adı; boş = köke). Bu sayfa oturumunda önce bir üretim yapılmış olmalı (görsel 0 kredi).",
+    description: "Flow projesindeki öğeleri doğrudan Flow servislerinden listeler ve yönetir (DOM yok, ön üretim gerekmez, sekme yönlendirme yok). action: list | rename | favorite | move | trash | restore | create_character | add_character_reference | create_scene | add_to_scene | upscale (2K/4K) | upscale_video (kredi harcar) | trim_video | crop (0–1) | save_frame | set_project_cover | raw.",
     inputSchema: {
       action: z.enum(['list', 'rename', 'favorite', 'move', 'trash', 'restore', 'create_character', 'add_character_reference', 'create_scene', 'add_to_scene', 'upscale', 'upscale_video', 'trim_video', 'crop', 'save_frame', 'set_project_cover', 'raw']),
+      project_id: projectIdArg,
       top: z.number().optional().describe('crop: üst kenar 0–1'),
       left: z.number().optional().describe('crop: sol kenar 0–1'),
       bottom: z.number().optional().describe('crop: alt kenar 0–1 (varsayılan 1)'),
       right: z.number().optional().describe('crop: sağ kenar 0–1 (varsayılan 1)'),
       seconds: z.number().optional().describe('save_frame: videodaki saniye'),
-      resolution: z.enum(['2k', '4k', '1080p']).optional().describe('upscale: 2k | 4k (4k aboneliğe bağlı). upscale_video: 1080p | 4k (kredi harcar).'),
+      resolution: z.enum(['2k', '4k', '1080p']).optional().describe('upscale: 2k | 4k. upscale_video: 1080p | 4k (kredi harcar).'),
       start: z.number().optional().describe('trim_video için başlangıç saniyesi (null = baştan).'),
       end: z.number().optional().describe('trim_video için bitiş saniyesi (null = sona kadar).'),
       out_dir: outDirArg,
@@ -743,7 +706,7 @@ server.registerTool(
       aspect_ratio: z.enum(['16:9', '9:16']).optional().describe('create_scene için oran.'),
       id: z.string().optional().describe('Öğe kimliği ya da mediaId (list dışında gerekli).'),
       name: z.string().optional().describe('rename için yeni ad; create_character için karakter adı.'),
-      mutation: z.record(z.string(), z.any()).optional().describe('raw için: Flow deposuna olduğu gibi gönderilecek işlem ({"type":"…", …}); {"$date":""} bir Date olur. Kaçış kapısı, dikkatli kullan.'),
+      mutation: z.record(z.string(), z.any()).optional().describe('raw için: Flow deposuna olduğu gibi gönderilecek işlem ({"type":"…", …}); {"$date":""} bir Date olur.'),
       value: z.boolean().optional().describe('favorite için: true ekler, false kaldırır (varsayılan true).'),
       collection_id: z.string().optional().describe('move için hedef koleksiyon kimliği ya da adı; boş bırakılırsa köke taşır.'),
       query: z.string().optional().describe('list için ada göre süzgeç.'),
@@ -751,19 +714,20 @@ server.registerTool(
     },
   },
   wrap(async (a) => {
-    const { action, out_dir, ...rest } = a;
+    const { action, out_dir, project_id, ...rest } = a;
     if (!['list', 'create_character', 'create_scene', 'raw'].includes(action) && !rest.id) throw new Error('id gerekli');
-    const r = await pageOp('library', { type: action, payload: rest }, action === 'upscale' ? 180000 : 60000);
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(project_id);
+    const r = await pageOp('library', { type: action, payload: { ...rest, projectId } }, action === 'upscale' ? 180000 : 60000);
     if (action === 'upscale_video' && r.outputs) {
       const files = [];
       for (const o of r.outputs) {
         if (!o.mediaId) continue;
-        // Upscaling runs for a few minutes; poll until the file is served.
         const until = Date.now() + 15 * 60 * 1000;
         let item;
         for (;;) {
           try {
-            item = await materialize({ mediaId: o.mediaId }, { label: `upscaled-${r.resolution}`, outDir: out_dir });
+            item = await materialize(o.mediaId, { projectId, label: `upscaled-${r.resolution}`, outDir: out_dir, waitMs: 120000 });
             break;
           } catch (e) {
             if (!/MEDIA_NOT_READY|geçici olarak/i.test(e.message) || Date.now() > until) { item = { mediaId: o.mediaId, error: e.message }; break; }
@@ -776,7 +740,7 @@ server.registerTool(
     }
     if (action === 'upscale' && r.base64) {
       const f = await writeMedia({ base64: r.base64 }, { label: `upscaled-${r.resolution}`, mediaId: r.mediaId, outDir: out_dir });
-      return { mediaId: r.mediaId, resolution: r.resolution, ...f };
+      return { projectId, mediaId: r.mediaId, resolution: r.resolution, ...f };
     }
     return r;
   }),
@@ -786,22 +750,27 @@ server.registerTool(
   'flow_agent',
   {
     title: 'Flow ajanı',
-    description: "Flow'un kendi ajanına (sohbet paneli) mesaj gönderir ve yanıtını döndürür. Ajan projeyi görebilir; istenirse kendisi üretim de başlatabilir (kredi harcayabilir). session_id verilirse aynı sohbet sürer. Bu sayfa oturumunda önce bir üretim yapılmış olmalı (görsel 0 kredi).",
+    description: "Flow'un kendi ajanına (sohbet paneli) doğrudan mesaj gönderir ve yanıtını döndürür (ön üretim gerekmez, sekme yönlendirme yok). session_id verilirse aynı sohbet sürer.",
     inputSchema: {
       prompt: z.string(),
+      project_id: projectIdArg,
       session_id: z.string().optional().describe('Önceki yanıttaki session_id; verilmezse yeni sohbet açılır.'),
-      attachments: z.array(z.string()).optional().describe('Mesaja eklenecek proje öğeleri (mediaId, öğe kimliği ya da adı): görsel, video ya da karakter. Yükleme yapılmaz; arayüzde isteme sürüklemekle aynı.'),
+      attachments: z.array(z.string()).optional().describe('Mesaja eklenecek proje öğeleri (mediaId, öğe kimliği ya da adı): görsel, video ya da karakter.'),
       timeout_ms: z.number().int().optional().describe('Yanıt için en çok bekleme (varsayılan 180000).'),
     },
   },
-  wrap(async (a) => pageOp('agent', { payload: a }, (a.timeout_ms || 180000) + 10000)),
+  wrap(async (a) => {
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    return pageOp('agent', { payload: { ...a, projectId } }, (a.timeout_ms || 180000) + 10000);
+  }),
 );
 
 server.registerTool(
   'flow_reload_extension',
   {
     title: 'Eklentiyi yeniden yükle',
-    description: 'Flow MCP Bridge eklentisini yeniden yükler ve köprülü Flow sekmelerini yeniler (eklenti kodu güncellenince). Eklenti 0.2+ gerekir.',
+    description: 'Flow MCP Bridge eklentisini yeniden yükler ve köprülü Flow sekmelerini yeniler (eklenti kodu güncellenince).',
     inputSchema: {},
   },
   wrap(async () => {
@@ -814,30 +783,39 @@ server.registerTool(
   'flow_generate_image',
   {
     title: 'Görsel üret',
-    description: `Flow'da görsel üretir (varsayılan model ${DEFAULT_IMAGE_MODEL}), sonucu yerel dosyaya yazar ve yolunu + mediaId'yi döndürür. mediaId sonraki çağrılarda referans olarak kullanılabilir.${CREDITS}`,
+    description: `Flow'da doğrudan servis üzerinden görsel üretir (/tool/ açmaz, varsayılan model ${DEFAULT_IMAGE_MODEL}), yerel dosyaya yazar ve yolunu + mediaId'yi döndürür. 1k/2k, düşünme düzeyi ve x1–x4 doğal olarak desteklenir.${CREDITS}`,
     inputSchema: {
       prompt: z.string(),
+      project_id: projectIdArg,
       aspect_ratio: z.enum(['1:1', '1:4', '4:1', '1:8', '8:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9']).optional().describe('Varsayılan 1:1.'),
       references: mediaList,
       model: z.string().optional().describe(`Flow görsel modeli: ${IMAGE_MODELS.join(' | ')}. Varsayılan "${DEFAULT_IMAGE_MODEL}". Abonelikte görsel 0 kredi.`),
-      resolution: z.enum(['1k', '2k']).optional().describe('Varsayılan 1k. 2k derin katmandan gider (1:1 → 2048×2048); bulunamazsa normal 1k yola düşer ve yanıtta söylenir.'),
-      thinking: z.enum(['low', 'medium', 'high']).optional().describe('Arayüzdeki düşünme düzeyi (Düşük/Orta/Yüksek). Derin katmandan gider.'),
-      count: z.number().int().min(1).max(4).optional().describe('Kaç görsel (x1–x4). 1\'den fazlası derin katmandan gider; hepsi dosyaya yazılır.'),
+      resolution: z.enum(['1k', '2k']).optional().describe('Varsayılan 1k. 2k (1:1 → 2048×2048, 16:9 → 2720×1530) doğrudan desteklenir.'),
+      thinking: z.enum(['low', 'medium', 'high']).optional().describe('Düşünme düzeyi (low / medium / high).'),
+      count: z.number().int().min(1).max(4).optional().describe('Kaç görsel (1–4); hepsi dosyaya yazılır.'),
       collection_id: z.string().optional(),
       save: z.boolean().optional().describe('Dosyaya yaz (varsayılan true). false ise yalnız mediaId döner.'),
       out_dir: outDirArg,
     },
   },
   wrap(async (a) => {
-    const referenceImageMediaIds = await toMediaIds(a.references, a.collection_id);
-    const r = await flowCall('FLOW_GEN_IMAGE', {
-      prompt: a.prompt,
-      modelDisplayName: a.model || DEFAULT_IMAGE_MODEL,
-      aspectRatio: a.aspect_ratio || '1:1',
-      referenceImageMediaIds,
-      collectionId: a.collection_id,
-    }, 300000, imageUpgrade(a));
-    return materializeAll(r, { label: a.prompt, outDir: a.out_dir, save: a.save !== false }, { resolution: a.resolution });
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    const referenceImageMediaIds = await toMediaIds(a.references, { projectId, collectionId: a.collection_id });
+    const r = await pageOp('generateImage', {
+      payload: {
+        projectId,
+        prompt: a.prompt,
+        modelDisplayName: a.model || DEFAULT_IMAGE_MODEL,
+        aspectRatio: a.aspect_ratio || '1:1',
+        resolution: a.resolution || '1k',
+        thinking: a.thinking,
+        count: a.count || 1,
+        referenceImageMediaIds,
+        collectionId: a.collection_id,
+      },
+    }, 300000);
+    return materializeMany(r, { label: a.prompt, outDir: a.out_dir, save: a.save !== false, waitMs: 300000 }, { resolution: a.resolution });
   }),
 );
 
@@ -845,9 +823,10 @@ server.registerTool(
   'flow_generate_video',
   {
     title: 'Video üret',
-    description: `Flow'da video üretir, dosyaya yazar. Mod otomatik: first_frame/last_frame varsa kareden video, source_video + source_video_mode='extend' ise uzatma, yoksa referanslı (içerik öğeleri). Dakikalar sürebilir. Arayüzdeki kredi: Veo 3.1 - Lite 10, Omni 1.2 Flash 720p/12 sn 42.${CREDITS}`,
+    description: `Flow'da doğrudan servis üzerinden video üretir (/tool/ açmaz), dosyaya yazar. Mod otomatik: first_frame/last_frame varsa kareden video, source_video + source_video_mode='extend' ise uzatma, yoksa referanslı. Arayüzdeki kredi: Veo 3.1 - Lite 10, Omni 1.2 Flash 720p/12 sn 42.${CREDITS}`,
     inputSchema: {
       prompt: z.string(),
+      project_id: projectIdArg,
       model: z.string().optional().describe(`Flow video modeli: ${VIDEO_MODELS.join(' | ')}. Boşsa Flow varsayılanı.`),
       first_frame: z.string().optional().describe('İlk kare: mediaId ya da dosya yolu.'),
       last_frame: z.string().optional().describe('Son kare: mediaId ya da dosya yolu.'),
@@ -856,31 +835,37 @@ server.registerTool(
       source_video_mode: z.enum(['edit', 'extend']).optional().describe("extend: source_video'yu duration_seconds kadar uzatır (kare verilemez)."),
       audio_references: mediaList,
       aspect_ratio: z.enum(['16:9', '9:16']).optional(),
-      duration_seconds: z.number().int().positive().optional().describe('Modelin izin verdiği sürelerden biri olmalı (Omni 1.2 Flash arayüzde 12 sn\'ye kadar).'),
-      resolution: z.enum(['360p', '720p', '1080p', '4k']).optional().describe('360p/720p normal yol. 1080p/4k derin katmandan gider; model desteklemiyorsa Flow reddeder (doğrulanmadı).'),
-      count: z.number().int().min(1).max(4).optional().describe('Kaç video (x1–x4); 1\'den fazlası derin katmandan gider ve her biri ayrıca kredi harcar.'),
+      duration_seconds: z.number().int().positive().optional().describe('Modelin izin verdiği sürelerden biri (Omni 1.2 Flash 12 sn\'ye kadar).'),
+      resolution: z.enum(['360p', '720p', '1080p', '4k']).optional().describe('360p / 720p / 1080p / 4k (model desteklemiyorsa Flow reddeder).'),
+      count: z.number().int().min(1).max(4).optional().describe('Kaç video (1–4); her biri ayrıca kredi harcar.'),
       collection_id: z.string().optional(),
       save: z.boolean().optional(),
       out_dir: outDirArg,
     },
   },
   wrap(async (a) => {
-    const c = a.collection_id;
-    const r = await flowCall('FLOW_GEN_VIDEO', {
-      prompt: a.prompt,
-      modelDisplayName: a.model,
-      firstFrameImageMediaId: await one(a.first_frame, c),
-      lastFrameImageMediaId: await one(a.last_frame, c),
-      referenceImageMediaIds: await toMediaIds(a.references, c),
-      sourceVideoMediaId: await one(a.source_video, c),
-      sourceVideoMode: a.source_video_mode,
-      audioReferenceMediaIds: await toMediaIds(a.audio_references, c),
-      aspectRatio: a.aspect_ratio,
-      durationSeconds: a.duration_seconds,
-      resolution: ['360p', '720p'].includes(a.resolution) ? a.resolution : undefined,
-      collectionId: c,
-    }, 120000, videoUpgrade(a));
-    return materializeAll(r, { label: a.prompt, outDir: a.out_dir, save: a.save !== false, waitMs: 1200000 });
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    const ctx = { projectId, collectionId: a.collection_id };
+    const r = await pageOp('generateVideo', {
+      payload: {
+        projectId,
+        prompt: a.prompt,
+        modelDisplayName: a.model,
+        firstFrameImageMediaId: await one(a.first_frame, ctx),
+        lastFrameImageMediaId: await one(a.last_frame, ctx),
+        referenceImageMediaIds: await toMediaIds(a.references, ctx),
+        sourceVideoMediaId: await one(a.source_video, ctx),
+        sourceVideoMode: a.source_video_mode,
+        audioReferenceMediaIds: await toMediaIds(a.audio_references, ctx),
+        aspectRatio: a.aspect_ratio,
+        durationSeconds: a.duration_seconds,
+        resolution: a.resolution,
+        count: a.count || 1,
+        collectionId: a.collection_id,
+      },
+    }, 180000);
+    return materializeMany(r, { label: a.prompt, outDir: a.out_dir, save: a.save !== false, waitMs: 1200000 });
   }),
 );
 
@@ -888,9 +873,10 @@ server.registerTool(
   'flow_generate_video_experimental',
   {
     title: 'Deneysel video',
-    description: `Flow'un deneysel video yolu (Flow.generate.videoExperimental). experimental_settings ör. {"experiments":{"codec":"prores"}} ProRes (.mov) ya da "dnxhr" (.mxf) çıktı ister.${CREDITS}`,
+    description: `Flow'un deneysel video yolu (/tool/ açmaz). experimental_settings ör. {"experiments":{"codec":"prores"}} ProRes (.mov) ya da "dnxhr" (.mxf) çıktı ister.${CREDITS}`,
     inputSchema: {
       model: z.string().describe(`Video modeli: ${VIDEO_MODELS.join(' | ')}`),
+      project_id: projectIdArg,
       prompt: z.string().optional(),
       first_frame: z.string().optional(),
       last_frame: z.string().optional(),
@@ -904,19 +890,26 @@ server.registerTool(
     },
   },
   wrap(async (a) => {
-    const r = await flowCall('FLOW_GEN_VIDEO_EXPERIMENTAL', {
-      modelDisplayName: a.model,
-      prompt: a.prompt,
-      firstFrameImageMediaId: await one(a.first_frame),
-      lastFrameImageMediaId: await one(a.last_frame),
-      referenceImageMediaIds: await toMediaIds(a.references),
-      sourceVideoMediaId: await one(a.source_video),
-      audioReferenceMediaIds: await toMediaIds(a.audio_references),
-      aspectRatio: a.aspect_ratio,
-      experimentalSettings: a.experimental_settings,
-      experimentalMediaInputs: a.experimental_media_inputs,
-    }, 120000);
-    return materialize(r, { label: a.prompt || 'video', outDir: a.out_dir, waitMs: 1200000 });
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    const ctx = { projectId };
+    const r = await pageOp('generateVideo', {
+      payload: {
+        projectId,
+        experimental: true,
+        modelDisplayName: a.model,
+        prompt: a.prompt,
+        firstFrameImageMediaId: await one(a.first_frame, ctx),
+        lastFrameImageMediaId: await one(a.last_frame, ctx),
+        referenceImageMediaIds: await toMediaIds(a.references, ctx),
+        sourceVideoMediaId: await one(a.source_video, ctx),
+        audioReferenceMediaIds: await toMediaIds(a.audio_references, ctx),
+        aspectRatio: a.aspect_ratio,
+        experimentalSettings: a.experimental_settings,
+        experimentalMediaInputs: a.experimental_media_inputs,
+      },
+    }, 180000);
+    return materializeMany(r, { label: a.prompt || 'video', outDir: a.out_dir, waitMs: 1200000 });
   }),
 );
 
@@ -924,7 +917,7 @@ server.registerTool(
   'flow_generate_text',
   {
     title: 'Metin üret (Gemini)',
-    description: 'Flow\'un metin modeliyle (Gemini) yanıt üretir. Görsel/video/ses dosyalarını girdi olarak verebilirsin.',
+    description: "Flow'un metin modeliyle (Gemini) doğrudan yanıt üretir (/tool/ açmaz). Görsel/video/ses dosyalarını girdi olarak verebilirsin.",
     inputSchema: {
       prompt: z.string(),
       system_instruction: z.string().optional(),
@@ -935,17 +928,20 @@ server.registerTool(
     },
   },
   wrap(async (a) => {
+    await ensureFlowPage();
     const load = async (list) => (list && list.length ? Promise.all(list.map(async (p) => {
       const f = await readLocalFile(p);
       return { base64: f.base64, mimeType: f.mimeType };
     })) : undefined);
-    const r = await flowCall('FLOW_GEN_TEXT', {
-      prompt: a.prompt,
-      systemInstruction: a.system_instruction,
-      thinkingLevel: a.thinking_level,
-      images: await load(a.images),
-      videos: await load(a.videos),
-      audios: await load(a.audios),
+    const r = await pageOp('generateText', {
+      payload: {
+        prompt: a.prompt,
+        systemInstruction: a.system_instruction,
+        thinkingLevel: a.thinking_level,
+        images: await load(a.images),
+        videos: await load(a.videos),
+        audios: await load(a.audios),
+      },
     }, 300000);
     return { text: r.text };
   }),
@@ -955,21 +951,24 @@ server.registerTool(
   'flow_decompose_layers',
   {
     title: 'Görseli katmanlara ayır',
-    description: `Bir görseli saydam PNG katmanlarına ayırır (Flow imageLayers). Katmanlar dosyaya yazılır.${CREDITS}`,
+    description: `Bir görseli doğrudan servis üzerinden saydam PNG katmanlarına ayırır (/tool/ açmaz). Katmanlar dosyaya yazılır.${CREDITS}`,
     inputSchema: {
       image: z.string().describe('mediaId ya da yerel dosya yolu.'),
+      project_id: projectIdArg,
       prompt: z.string().optional(),
       collection_id: z.string().optional(),
       out_dir: outDirArg,
     },
   },
   wrap(async (a) => {
-    const mediaId = await one(a.image, a.collection_id);
-    const r = await flowCall('FLOW_DECOMPOSE_IMAGE_LAYERS', { mediaId, prompt: a.prompt, collectionId: a.collection_id }, 600000);
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    const mediaId = await one(a.image, { projectId, collectionId: a.collection_id });
+    const r = await pageOp('decomposeLayers', { payload: { projectId, mediaId, prompt: a.prompt, collectionId: a.collection_id } }, 600000);
     const layers = [];
     let i = 0;
-    for (const l of r.layers || []) layers.push(await materialize(l, { label: `layer-${i++}`, outDir: a.out_dir }));
-    return { workflowId: r.workflowId, collectionId: r.collectionId, layers };
+    for (const l of r.layers || []) layers.push(await materialize(l.mediaId, { projectId, label: `layer-${i++}`, outDir: a.out_dir }));
+    return { projectId, workflowId: r.workflowId, collectionId: r.collectionId, layers };
   }),
 );
 
@@ -977,9 +976,10 @@ server.registerTool(
   'flow_generate_svg_layers',
   {
     title: 'Katmanlı SVG üret',
-    description: `İstemden (ve isteğe bağlı temel görselden) katmanlı SVG üretir; SVG dosyaya yazılır.${CREDITS}`,
+    description: `İstemden (ve isteğe bağlı temel görselden) doğrudan servis üzerinden katmanlı SVG üretir (/tool/ açmaz); SVG dosyaya yazılır.${CREDITS}`,
     inputSchema: {
       prompt: z.string(),
+      project_id: projectIdArg,
       aspect_ratio: z.string().optional(),
       base_image: z.string().optional().describe('mediaId ya da dosya yolu.'),
       references: mediaList,
@@ -988,16 +988,21 @@ server.registerTool(
     },
   },
   wrap(async (a) => {
-    const c = a.collection_id;
-    const r = await flowCall('FLOW_GENERATE_SVG_LAYERS', {
-      prompt: a.prompt,
-      aspectRatio: a.aspect_ratio,
-      baseImageMediaId: await one(a.base_image, c),
-      referenceImageMediaIds: await toMediaIds(a.references, c),
-      collectionId: c,
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    const ctx = { projectId, collectionId: a.collection_id };
+    const r = await pageOp('generateSvgLayers', {
+      payload: {
+        projectId,
+        prompt: a.prompt,
+        aspectRatio: a.aspect_ratio,
+        baseImageMediaId: await one(a.base_image, ctx),
+        referenceImageMediaIds: await toMediaIds(a.references, ctx),
+        collectionId: a.collection_id,
+      },
     }, 600000);
     const svg = await writeMedia({ base64: Buffer.from(r.svgCode).toString('base64'), mimeType: 'image/svg+xml' }, { label: a.prompt, outDir: a.out_dir });
-    return { ...svg, layerCount: (r.layers || []).length, layers: r.layers, previewImageUri: r.previewImageUri };
+    return { projectId, ...svg, layerCount: (r.layers || []).length, layers: r.layers, previewImageUri: r.previewImageUri };
   }),
 );
 
@@ -1005,18 +1010,23 @@ server.registerTool(
   'flow_upload',
   {
     title: 'Dosya yükle',
-    description: 'Yerel dosyayı Flow\'a yükler ve mediaId döndürür. hidden=true (varsayılan) ise Kitaplık\'ta görünmez; görünür kayıt için flow_save kullan.',
+    description: "Yerel dosyayı Flow'a doğrudan yükler (/tool/ açmaz) ve mediaId döndürür. hidden=true (varsayılan) ise Kitaplık'ta görünmez; görünür kayıt için flow_save kullan.",
     inputSchema: {
       file: z.string(),
+      project_id: projectIdArg,
       name: z.string().optional(),
       hidden: z.boolean().optional(),
       collection_id: z.string().optional(),
     },
   },
   wrap(async (a) => {
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
     const f = await readLocalFile(a.file);
-    const r = await flowCall('FLOW_UPLOAD', { base64: f.base64, mimeType: f.mimeType, name: a.name || f.name, isHidden: a.hidden !== false, collectionId: a.collection_id }, 180000);
-    return { mediaId: r.id };
+    const r = await pageOp('upload', {
+      payload: { projectId, base64: f.base64, mimeType: f.mimeType, name: a.name || f.name, isHidden: a.hidden !== false, collectionId: a.collection_id },
+    }, 180000);
+    return { projectId, mediaId: r.mediaId || r.id };
   }),
 );
 
@@ -1024,13 +1034,22 @@ server.registerTool(
   'flow_save',
   {
     title: 'Projeye kaydet',
-    description: 'Yerel dosyayı Flow projesine görünür medya olarak kaydeder, mediaId döndürür.',
-    inputSchema: { file: z.string(), name: z.string().optional(), collection_id: z.string().optional() },
+    description: 'Yerel dosyayı Flow projesine görünür medya olarak doğrudan kaydeder (/tool/ açmaz), mediaId döndürür.',
+    inputSchema: {
+      file: z.string(),
+      project_id: projectIdArg,
+      name: z.string().optional(),
+      collection_id: z.string().optional(),
+    },
   },
   wrap(async (a) => {
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
     const f = await readLocalFile(a.file);
-    const r = await flowCall('FLOW_SAVE', { base64: f.base64, mimeType: f.mimeType, name: a.name || f.name, collectionId: a.collection_id }, 180000);
-    return { mediaId: r.id };
+    const r = await pageOp('upload', {
+      payload: { projectId, base64: f.base64, mimeType: f.mimeType, name: a.name || f.name, isHidden: false, collectionId: a.collection_id },
+    }, 180000);
+    return { projectId, mediaId: r.mediaId || r.id };
   }),
 );
 
@@ -1038,12 +1057,19 @@ server.registerTool(
   'flow_get_media',
   {
     title: 'Medyayı indir',
-    description: 'Bir Flow mediaId\'sini yerel dosyaya yazar (base64 sohbete dökülmez).',
-    inputSchema: { media_id: z.string(), label: z.string().optional(), out_dir: outDirArg },
+    description: "Bir Flow mediaId'sini doğrudan yerel dosyaya yazar (/tool/ açmaz, base64 sohbete dökülmez).",
+    inputSchema: {
+      media_id: z.string(),
+      project_id: projectIdArg,
+      label: z.string().optional(),
+      out_dir: outDirArg,
+    },
   },
   wrap(async (a) => {
-    const m = await fetchMedia(a.media_id);
-    return { mediaId: a.media_id, ...(await writeMedia(m, { label: a.label || 'media', mediaId: a.media_id, outDir: a.out_dir })) };
+    await ensureFlowPage();
+    const projectId = a.project_id || loadState().projectId || undefined;
+    const { buf, mimeType } = await fetchMediaBuffer(a.media_id, { projectId, waitMs: 180000 });
+    return { mediaId: a.media_id, ...(await writeBuffer(buf, mimeType, { label: a.label || 'media', mediaId: a.media_id, outDir: a.out_dir })) };
   }),
 );
 
@@ -1051,34 +1077,49 @@ server.registerTool(
   'flow_get_media_url',
   {
     title: 'Medya adresi',
-    description: 'Bir mediaId için Flow\'un verdiği adresi döndürür.',
-    inputSchema: { media_id: z.string() },
+    description: "Bir mediaId için Flow'un verdiği imzalı adresi döndürür (/tool/ açmaz).",
+    inputSchema: {
+      media_id: z.string(),
+      project_id: projectIdArg,
+    },
   },
-  wrap(async (a) => flowCall('FLOW_MEDIA_GET_URL', { mediaId: a.media_id }, 60000)),
+  wrap(async (a) => {
+    await ensureFlowPage();
+    const projectId = a.project_id || loadState().projectId || undefined;
+    return pageOp('getMedia', { payload: { mediaId: a.media_id, projectId, waitMs: 60000, needBase64: false } }, 75000);
+  }),
 );
 
 server.registerTool(
   'flow_collection',
   {
     title: 'Koleksiyon',
-    description: 'Başlığa göre Flow koleksiyonu bulur ya da oluşturur; collectionId döndürür. Üretimleri gruplamak için.',
-    inputSchema: { title: z.string(), create_new: z.boolean().optional() },
+    description: 'Başlığa göre Flow koleksiyonu bulur ya da oluşturur (/tool/ açmaz); collectionId döndürür.',
+    inputSchema: {
+      title: z.string(),
+      project_id: projectIdArg,
+      create_new: z.boolean().optional(),
+    },
   },
-  wrap(async (a) => flowCall(a.create_new ? 'FLOW_COLLECTION_CREATE' : 'FLOW_COLLECTION_GET_OR_CREATE', { title: a.title }, 60000)),
+  wrap(async (a) => {
+    await ensureFlowPage();
+    const projectId = await resolveProjectId(a.project_id);
+    return pageOp('collection', { payload: { projectId, title: a.title, createNew: !!a.create_new } }, 60000);
+  }),
 );
 
 server.registerTool(
   'flow_pull_tool_source',
   {
     title: 'Araç kaynağını çek',
-    description: 'Açık Flow aracının kaynak dosyalarını (React/TS, flow-sdk kullanan) yerel klasöre yazar. tool_url verilirse önce o aracı açar. Bu kodu inceleyip araçların kendi işlevlerini MCP\'ye taşıyabilirsin.',
+    description: 'İsteğe bağlı: belirli bir Flow aracının (applet) kaynak dosyalarını yerel klasöre yazar. tool_url verilirse yalnız bu işlem için o aracı açar.',
     inputSchema: {
       tool_url: z.string().optional(),
       out_dir: z.string().optional().describe('Varsayılan: <çıktı klasörü>/tools/<toolId>'),
     },
   },
   wrap(async (a) => {
-    if (a.tool_url) await ext('navigate', { url: a.tool_url }, 40000);
+    if (a.tool_url) await ext('navigate', { url: withAuth(a.tool_url) }, 40000);
     let c = null;
     for (let i = 0; i < 40; i++) {
       c = await bridge('getCompile', {}, 5000).catch(() => null);
@@ -1086,7 +1127,7 @@ server.registerTool(
       c = null;
       await new Promise((r) => setTimeout(r, 500));
     }
-    if (!c) throw new Error('Araç kaynağı yakalanamadı. Bir aracı açıp (flow_open) tekrar dene.');
+    if (!c) throw new Error('Araç kaynağı yakalanamadı. tool_url vererek tekrar dene.');
     const toolId = (c.url.match(/\/tool\/([^/?#]+)/) || [])[1] || 'tool';
     const dir = a.out_dir || path.join(OUT_DIR, 'tools', toolId);
     for (const f of c.files) {
@@ -1103,33 +1144,31 @@ server.registerTool(
   'flow_doctor',
   {
     title: 'Teşhis',
-    description: 'flow-mcp\'nin bütün katmanlarını kontrol eder: hub, eklenti bağlantısı ve sürümü, çalışma sekmesi, Flow sayfası, kök enjektör, içerik imzaları (üretim, kütüphane, düzenleme, hesap, proje, hata, ajan), hesap/kredi ve güncelleme. Her başarısız madde için docs/REPAIR.md bölümünü söyler. Bir şey bozulduğunda ilk çağrılacak araç.',
-    inputSchema: { open_tool: z.boolean().optional().describe('Üretim imzalarını da görmek için gerekirse çalışma sekmesinde aracı aç (varsayılan true).') },
+    description: "flow-mcp'nin bütün katmanlarını /tool/ açmadan kontrol eder: hub, eklenti bağlantısı ve sürümü, Flow kök sayfası, kök enjektör, modül yükleyici, doğrudan servis imzaları (çekirdek, üretim, yükleme, medya, kütüphane, düzenleme, hesap, proje, hata, ajan, metin/SVG), hesap/kredi ve güncelleme.",
+    inputSchema: {},
   },
-  wrap(async ({ open_tool = true }) => {
+  wrap(async () => {
     const checks = [];
-    const add = (name, ok, detail, fix) => checks.push({ check: name, ok: !!ok, ...(detail !== undefined ? { detail } : {}), ...(ok ? {} : { fix }) });
+    const add = (name, okFlag, detail, fix) => checks.push({ check: name, ok: !!okFlag, ...(detail !== undefined ? { detail } : {}), ...(okFlag ? {} : { fix }) });
     const hub = mode === 'peer' ? await ext('hubStatus', {}, 5000).catch((e) => ({ error: e.message })) : hubStatus();
     add('node', Number(process.versions.node.split('.')[0]) >= 20, process.versions.node, 'Node 20+ kur (docs/INSTALL.md).');
     add('hub', !!hub && !hub.error, { mode, port: PORT }, 'REPAIR.md#1-hub-ve-eklenti');
     add('extension', hub && hub.extensionConnected, hub && hub.extensionVersion, 'Chrome açık mı, eklenti yüklü mü? REPAIR.md#1-hub-ve-eklenti');
     if (!(hub && hub.extensionConnected)) return { ok: false, checks, guide: path.join(REPO_DIR, 'docs/REPAIR.md') };
     add('version', hub.extensionVersion === VERSION, { server: VERSION, extension: hub.extensionVersion }, 'flow_reload_extension çağır; olmazsa chrome://extensions içinde eklentiyi yenile. REPAIR.md#2-surum-uyumsuzlugu');
-    let page = null;
-    try { await ensureFlowPage(); page = true; } catch (e) { page = false; add('flow_page', false, e.message, 'REPAIR.md#1-hub-ve-eklenti'); }
-    if (page && open_tool) { try { await ensureApplet(); } catch (e) { add('workspace', false, e.message, 'REPAIR.md#5-calisma-alani'); } }
+    let page = false;
+    try { await ensureFlowPage(); page = true; } catch (e) { add('flow_page', false, e.message, 'REPAIR.md#1-hub-ve-eklenti'); }
     let sig = null;
     if (page) { try { sig = await bridge('signatures', {}, 60000); } catch (e) { add('signatures', false, e.message, 'REPAIR.md#3-imzalar'); } }
     if (sig) {
-      add('page_init', sig.init === 'ok', sig.init, 'Flow kaynağı okunamadı ya da namespace değişti: REPAIR.md#3-imzalar');
+      add('page_init', sig.init === 'ok', { page: sig.page, init: sig.init }, 'Flow kaynağı okunamadı ya da namespace değişti: REPAIR.md#3-imzalar');
       add('injector', !!sig.injector, sig.injector || 'yok', 'Enjeksiyon kancası tutmadı: REPAIR.md#4-kok-enjektor');
-      const groups = ['generation', 'store', 'library', 'edit', 'account', 'projects', 'errors'];
+      const groups = ['modules', 'core', 'generation', 'upload', 'media', 'library', 'edit', 'account', 'projects', 'errors', 'extra'];
       for (const g of groups) {
         const v = sig[g] || {};
-        const missing = Object.entries(v).filter(([k, x]) => x === false).map(([k]) => k);
+        const missing = Object.entries(v).filter(([, x]) => x === false).map(([k]) => k);
         add(`signatures.${g}`, missing.length === 0, missing.length ? { missing, ...(v.note ? { note: v.note } : {}) } : 'tamam', `REPAIR.md#3-imzalar (${g}: ${missing.join(', ')})`);
       }
-      add('applet', sig.applet, sig.page, 'Araç açık değil: REPAIR.md#5-calisma-alani');
       add('agent', sig.agent, sig.agentNote, 'REPAIR.md#3-imzalar (agent)');
     }
     try {
@@ -1148,7 +1187,7 @@ server.registerTool(
   'flow_update',
   {
     title: 'Sürüm kontrolü ve güncelleme',
-    description: `Yerel flow-mcp sürümünü ${UPSTREAM} ile karşılaştırır. action: check (varsayılan; yeni sürüm ve değişiklik listesi) | apply (yerel değişiklik yoksa git pull --ff-only, gerekirse npm install, eklentiyi yeniden yükler; sonra MCP sunucusu yeniden başlatılmalı).`,
+    description: `Yerel flow-mcp sürümünü ${UPSTREAM} ile karşılaştırır. action: check (varsayılan) | apply (yerel değişiklik yoksa git pull --ff-only, gerekirse npm install, eklentiyi yeniden yükler; sonra MCP sunucusu yeniden başlatılmalı).`,
     inputSchema: { action: z.enum(['check', 'apply']).optional() },
   },
   wrap(async ({ action = 'check' }) => {
@@ -1163,7 +1202,6 @@ server.registerTool(
     const pull = await run('git', ['pull', '--ff-only', 'origin', 'main'], { timeout: 120000 });
     if (!pull.ok) throw new Error('git pull başarısız: ' + (pull.stderr || pull.stdout).slice(0, 400));
     const changed = (await run('git', ['diff', '--name-only', before, 'HEAD'])).stdout.split('\n').filter(Boolean);
-    // npm install only when dependencies changed (a version bump alone does not need it).
     const deps = (ref) => run('git', ['show', `${ref}:package.json`]).then((r) => { try { const j = JSON.parse(r.stdout); return JSON.stringify([j.dependencies || {}, j.optionalDependencies || {}]); } catch { return ''; } });
     const depsChanged = changed.includes('package-lock.json') || (changed.includes('package.json') && (await deps(before)) !== (await deps('HEAD')));
     let npm = null;
@@ -1184,12 +1222,11 @@ server.registerTool(
   'flow_dump_source',
   {
     title: "Flow'un güncel kaynağını kaydet",
-    description: "Onarım için: açık Flow sayfasının yüklediği JS paketlerini tek dosyaya yazar (varsayılan captures/host.js). İmzaları yeniden bulmak için docs/REPAIR.md'deki işaret metinleri bu dosyada aranır.",
-    inputSchema: { out: z.string().optional().describe('Dosya yolu (varsayılan <repo>/captures/host.js)'), open_tool: z.boolean().optional().describe('Üretim modülü de yüklensin diye önce aracı aç (varsayılan true).') },
+    description: "Onarım için: Flow'un tüm JS paketlerini (projeler + proje modülü dahil, /tool/ açmadan bellekte yükleyerek) tek dosyaya yazar (varsayılan captures/host.js).",
+    inputSchema: { out: z.string().optional().describe('Dosya yolu (varsayılan <repo>/captures/host.js)') },
   },
-  wrap(async ({ out, open_tool = true }) => {
-    if (open_tool) await ensureApplet().catch(() => ensureFlowPage());
-    else await ensureFlowPage();
+  wrap(async ({ out }) => {
+    await ensureFlowPage();
     const r = await bridge('source', {}, 120000);
     const file = out || path.join(REPO_DIR, 'captures', 'host.js');
     await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -1201,8 +1238,8 @@ server.registerTool(
 server.registerTool(
   'flow_request',
   {
-    title: 'Ham flow-sdk isteği',
-    description: 'Doğrudan flow-sdk isteği gönderir (ör. FLOW_STORAGE_KEYS, FLOW_GEN_VIDEO_EXPERIMENTAL). payload flow-sdk biçimindedir. Uzun base64 yanıtları kısaltılır; medya için flow_get_media kullan.',
+    title: 'Ham flow-sdk isteği (kaçış kapısı)',
+    description: 'Yalnız açık bir Flow aracı sekmesi varsa ham FLOW_* SDK isteği gönderir. Normal işler için diğer doğrudan araçları kullan.',
     inputSchema: {
       type: z.string().regex(/^FLOW_[A-Z_]+$/),
       payload: z.record(z.string(), z.any()).optional(),
@@ -1210,7 +1247,7 @@ server.registerTool(
     },
   },
   wrap(async (a) => {
-    const r = await flowCall(a.type, a.payload || {}, a.timeout_ms || 120000);
+    const r = await bridge('call', { type: a.type, payload: a.payload || {} }, a.timeout_ms || 120000);
     return JSON.parse(JSON.stringify(r ?? null, (k, v) => (typeof v === 'string' && v.length > 2000 ? `${v.slice(0, 200)}…(${v.length} karakter)` : v)));
   }),
 );
@@ -1219,7 +1256,6 @@ server.registerTool(
 
 await connectTransport();
 await server.connect(new StdioServerTransport());
-// The MCP client owns our lifetime: exit when it closes stdin (peers re-elect a hub).
 process.stdin.on('end', () => process.exit(0));
 process.stdin.on('close', () => process.exit(0));
 log(`MCP ready (${mode}), output: ${OUT_DIR}`);

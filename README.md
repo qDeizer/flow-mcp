@@ -1,24 +1,14 @@
 # flow-mcp
 
-Google Flow'daki araçların (applet) kullandığı `flow-sdk` köprüsünü AI ajanlarına MCP olarak açar. Bütün çağrılar senin Chrome'undaki Google oturumunla ve Flow aboneliğinle çalışır. API anahtarı gerekmez.
+Google Flow'u (`flow.google.com`) AI ajanlarına MCP olarak açar. Bütün çağrılar senin Chrome'undaki Google oturumunla ve Flow aboneliğinle, DOM'a dokunmadan ve `/tool/` araç sekmesi açmadan doğrudan Flow'un kendi servisleri üzerinden çalışır. API anahtarı gerekmez.
 
-## Neden DOM ya da ağ isteği değil
+## Mimari: neden DOM değil, neden `/tool/` değil
 
-Flow araçları (Parallax Poster, SVG Editor vb.) sandbox bir iframe'de çalışan React uygulamalarıdır. Host sayfayla tek bir `MessagePort` üzerinden konuşurlar. Protokol şu:
-
-```
-applet → host : { type: 'FLOW_GEN_IMAGE', id: 7, payload: { prompt, modelDisplayName, aspectRatio, ... } }
-host → applet : { type: 'FLOW_RESPONSE', id: 7, payload: { mediaId, base64?, mimeType? } }   // ya da { error }
-```
-
-Bu sözleşme Google'ın kullanıcıların kendi yazdığı bütün araçlar için sabit tuttuğu SDK'dır. SDK kaynağındaki yorumda "public SDK interfaces" olarak geçiyor. DOM'dan ve iç `batchexecute` RPC'lerinden çok daha az değişir. Ayrıca reCAPTCHA ve oturum işini host sayfa kendisi halleder.
-
-Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
-
-- Host'un `port1.onmessage` işleyicisini yakalar. İşleyici, gövdesinde `FLOW_CANCEL` geçmesinden tanınır.
-- Bu işleyiciye kendi isteklerini verir. İstek kimlikleri 1,5 milyardan başlar; applet'lerin kendi kimlikleri bu aralığa hiç ulaşmaz.
-- Yanıtları `port1.postMessage` üzerinde, applet'e ulaşmadan yakalar.
-- Arayüze dokunmaz.
+- **DOM yok, ham RPC taklidi yok:** reCAPTCHA Enterprise ve oturum yönetimini Flow'un kendi kodu yapar.
+- **Araç (applet) sekmesi yok (`0.4.0`):** Eklenti `https://flow.google.com/` sayfasında `document_start` anında Angular kök enjektörünü yakalar, Flow'un lazy proje modüllerini **sekme adresini değiştirmeden bellekte yükler** ve doğrudan Flow'un kendi root servislerini (`ProjectTilesService`, `MediaService`, `UrlSigner`, `ProjectMetaService`, `Credits`, `Profile`, `Agent` vb.) çağırır.
+- **Ölçeklenebilir çoklu proje ve paralellik:** Tek bir `https://flow.google.com/` çalışma sekmesi yeterlidir; `/project/<id>/tool/<toolId>` adresine asla gidilmez, `esbuild-wasm`/sandbox iframe derlenmez, hesapta hiç Flow aracı olmasa da çalışır. Her üretim, yükleme, indirme, koleksiyon, kütüphane ve ajan aracı `project_id` parametresi alır; birden çok ajan farklı projelerde aynı anda paralel çalışabilir.
+- **İçerik imzaları:** Küçültülmüş adlar asla sabit yazılmaz; her servis ve alan adı kalıcı metin çapalarıyla (`"PROJECT_TILES"`, `"MEDIA"`, `"CREATE_PROJECT"`, `"MODEL_CONFIG"`, `"CREDITS"` vb.) çalışma anında bulunur.
+- **Doğrudan indirme:** Medya hazır olunca imzalı URL doğrudan Node tarafında indirilir; büyük base64 verisi eklenti köprüsünden taşınmaz.
 
 ## Bileşenler
 
@@ -86,12 +76,12 @@ Codex, Claude Desktop ve diğer istemciler, ortam değişkenleri, güncelleme, k
 - Görseller sohbete base64 olarak dökülmez; dosyaya yazılır ve yolu döner.
 - Referanslar ya mediaId ya da yerel dosya yolu olabilir; dosyalar gizli olarak yüklenir.
 
-## Çalışma alanı: sabit link yok, sekmen elden gitmez
+## Çalışma alanı: sabit link yok, `/tool/` açılmaz, sekmen elden gitmez
 
-- MCP kendi **çalışma sekmesini** simge durumundaki ayrı bir pencerede açar. Senin açık Flow sekmelerine gitmez, onları başka adrese götürmez, öne gelmez.
-- Üretim için bir araç (applet) sayfası gerekir. Açık değilse MCP seçili projeyi ve aracı kendisi açar; seçim yoksa en son projeyi ve hesaptaki ilk aracı kullanır, proje hiç yoksa `flow-mcp` adında bir proje oluşturur. Seçim `~/.flow-mcp/state.json` dosyasında tutulur (`authuser`, `projectId`, `toolId`).
-- Proje, araç ve hesap verileri Flow'un kendi servislerinden okunur. Eklenti sayfa yüklenirken Flow'un enjeksiyon fonksiyonuna bir kanca koyar ve kök enjektörü yakalar. Bu yüzden kredi, hesap, projeler ve kütüphane üretim yapmadan çalışır. Kancanın adı da içerik imzasıyla bulunur ve önbelleğe yazılır; tutmazsa eski yol (ilk üretimde yakalama) devreye girer.
-- Proje oluşturma ve listeleme için Flow'un kendi sorgu ve mutasyon kurucuları çalıştırılır; Flow'un sarmalayıcısı bir anlığına "ayarları ver" ile değiştirilir. Böylece enjeksiyon bağlamı gerekmez ve RPC'yi Flow'un kodu yapar.
+- MCP kendi **çalışma sekmesini** simge durumundaki ayrı bir pencerede yalnız `https://flow.google.com/` (veya `?authuser=N`) adresinde açar. `/project/<id>/tool/<toolId>` adresine asla gitmez, senin açık Flow sekmelerine dokunmaz, öne gelmez.
+- Tüm üretim, kütüphane, ajan, yükleme, indirme ve koleksiyon araçları doğrudan Flow servislerini çağırır ve isteğe bağlı `project_id` parametresi alır; farklı projelere paralel istekler tek sekmeden aynı anda yürür.
+- `project_id` verilmezse `~/.flow-mcp/state.json` içindeki varsayılan proje kullanılır (`flow_projects open` yalnız bu varsayılanı günceller, sekmeyi yönlendirmez). Seçim yoksa en son proje seçilir; proje hiç yoksa `flow-mcp` adında bir proje oluşturulur.
+- Hesapta hiç Flow aracı (applet) olması gerekmez. `flow_library` ve `flow_agent` ön üretim gerektirmez.
 
 ## Hesap ve kredi
 
@@ -227,7 +217,6 @@ Projedeki görsel, video ya da karakter, yükleme yapmadan kimliğiyle mesaja ek
 
 ## Sınırlar
 
-- Chrome açık olmalı ve eklenti yüklü olmalı (kapalıysa otomatik başlatma henüz yok, bkz. [TODO.md](TODO.md)). Gerekli Flow sayfasını MCP gizli çalışma penceresinde kendisi açar.
-- Hesapta en az bir Flow aracı (applet) olmalı; üretim isteği bir aracın köprüsünden geçer.
-- Bu, Google'ın resmî bir dış API'si değil. Kendi oturumunla, Flow'un kendi araçlarının kullandığı yol üzerinden yapılan bir otomasyon. Google SDK protokolünü değiştirirse `main.js` güncellenmelidir. Derin katmanın imzaları tutmazsa yalnız 2k/x2–x4/düşünme kaybolur; normal üretim sürer. Protokol sürümlü ve araçlarla geriye uyumlu tutulduğu için bu düşük olasılık.
+- Chrome açık olmalı ve eklenti yüklü olmalı (kapalıysa otomatik başlatma henüz yok, bkz. [TODO.md](TODO.md)). Gerekli Flow kök sayfasını (`https://flow.google.com/`) MCP gizli çalışma penceresinde kendisi açar.
+- Bu, Google'ın resmî bir dış API'si değil. Kendi oturumunla, Flow'un kendi servis katmanı üzerinden çalışan bir otomasyon. Google iç kodunu değiştirdiğinde bir imza kırılırsa `flow_doctor` tam katmanı gösterir ve [docs/REPAIR.md](docs/REPAIR.md) ile onarılır.
 - Medya seçici, kamera ve mikrofon gibi kullanıcı etkileşimi isteyen istekler MCP'de anlamlı değil.

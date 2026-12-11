@@ -1,12 +1,13 @@
 // Flow MCP Bridge — background service worker.
 // Connects to the local MCP hub over WebSocket and routes requests to the
-// Flow tab's relay port.
+// Flow tab's relay port. All normal operations run directly through Flow's
+// services on https://flow.google.com/ (no /tool/ applet tab needed).
 const WS_URL = 'ws://127.0.0.1:17345/ext';
 const VERSION = chrome.runtime.getManifest().version;
 
 /** tabId -> {port, url, at} */
 const tabs = new Map();
-/** rid -> {wsId} */
+/** rid -> {wsId, tabId} */
 const inflight = new Map();
 let ws = null;
 let ridSeq = 0;
@@ -26,6 +27,14 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     const cur = tabs.get(tabId);
     if (cur && cur.port === port) tabs.delete(tabId);
+    // Reject any in-flight requests bound to this disconnected tab instead of
+    // letting them sit until timeout.
+    for (const [rid, entry] of [...inflight.entries()]) {
+      if (entry.tabId === tabId) {
+        inflight.delete(rid);
+        send({ id: entry.wsId, ok: false, error: 'NO_FLOW_TAB: Flow sekmesi kapandı ya da yenilendi.' });
+      }
+    }
   });
 });
 
@@ -35,22 +44,31 @@ function send(obj) {
 
 async function flowTabs() {
   const list = await chrome.tabs.query({ url: 'https://flow.google.com/*' });
-  return list.map((t) => ({ tabId: t.id, url: t.url, active: t.active, bridged: tabs.has(t.id) }));
+  const wId = await loadWorker();
+  return list.map((t) => ({ tabId: t.id, url: t.url, active: t.active, worker: t.id === wId, bridged: tabs.has(t.id) }));
 }
 
-// Flow work runs in one worker tab of our own, kept in a minimized window so it
-// never takes focus or replaces a tab the user is reading. Remembered across
-// service-worker restarts.
+// Flow work runs in one quiet worker tab of our own, kept in a minimized window
+// on https://flow.google.com/ so it never takes focus, never opens /tool/ URLs,
+// and never navigates tabs the user is reading. Remembered across SW restarts.
 let workerTabId = null;
 async function loadWorker() {
   if (workerTabId != null) return workerTabId;
-  try { const { workerTab } = await chrome.storage.local.get('workerTab'); if (workerTab != null) workerTabId = workerTab; } catch {}
+  try {
+    const { workerTab } = await chrome.storage.local.get('workerTab');
+    if (workerTab != null) workerTabId = workerTab;
+  } catch {}
   return workerTabId;
 }
 async function workerAlive() {
   const id = await loadWorker();
   if (id == null) return null;
-  try { const t = await chrome.tabs.get(id); return t && /^https:\/\/flow\.google\.com\//.test(t.url || t.pendingUrl || '') ? t : null; } catch { return null; }
+  try {
+    const t = await chrome.tabs.get(id);
+    return t && /^https:\/\/flow\.google\.com\//.test(t.url || t.pendingUrl || '') ? t : null;
+  } catch {
+    return null;
+  }
 }
 async function openWorker(url, show) {
   let t = await workerAlive();
@@ -70,16 +88,17 @@ async function openWorker(url, show) {
   return t;
 }
 
-async function pickTab(tabId) {
+async function pickTab(tabId, preferApplet = false) {
   if (tabId && tabs.has(tabId)) return tabId;
   const w = await workerAlive();
-  if (w && tabs.has(w.id)) return w.id;
+  if (w && tabs.has(w.id) && (!preferApplet || /\/tool\//.test(w.url || ''))) return w.id;
   const list = await chrome.tabs.query({ url: 'https://flow.google.com/*' });
-  // Newest bridge first: an old background tab's applet can go stale and answer
-  // every call with "service unavailable".
   const bridged = list.filter((t) => tabs.has(t.id)).sort((a, b) => tabs.get(b.id).at - tabs.get(a.id).at);
-  const toolTab = bridged.find((t) => /\/tool\//.test(t.url || ''));
-  return (toolTab || bridged[0] || {}).id;
+  if (preferApplet) {
+    const toolTab = bridged.find((t) => /\/tool\//.test(t.url || ''));
+    if (toolTab) return toolTab.id;
+  }
+  return (bridged[0] || {}).id;
 }
 
 function waitForBridge(tabId, timeoutMs) {
@@ -141,11 +160,20 @@ async function handle(msg) {
       let list = [], debug = [];
       for (const u of variants) {
         let text = '', status = 0;
-        try { const r = await fetch(u, { method: 'POST', credentials: 'include' }); status = r.status; text = await r.text(); } catch (e) { debug.push({ error: String(e) }); continue; }
+        try {
+          const r = await fetch(u, { method: 'POST', credentials: 'include' });
+          status = r.status;
+          text = await r.text();
+        } catch (e) {
+          debug.push({ error: String(e) });
+          continue;
+        }
         try {
           const data = JSON.parse(text.slice(text.indexOf('[')));
           const rows = Array.isArray(data[1]) ? data[1] : [];
-          list = rows.map((row, i) => ({ authuser: typeof row[7] === 'number' ? row[7] : i, name: row[2] || null, email: row[3] || null, signedIn: row[9] === 1 })).filter((x) => x.email);
+          list = rows
+            .map((row, i) => ({ authuser: typeof row[7] === 'number' ? row[7] : i, name: row[2] || null, email: row[3] || null, signedIn: row[9] === 1 }))
+            .filter((x) => x.email);
         } catch {}
         if (list.length) break;
         debug.push({ status, length: text.length, head: text.slice(0, 80).replace(/[\w.+-]+@[\w.-]+/g, '<email>') });
@@ -159,13 +187,21 @@ async function handle(msg) {
     }
 
     if (op === 'bridge') {
-      const tabId = await pickTab(msg.tabId);
+      const preferApplet = msg.bridgeOp === 'call' || msg.bridgeOp === 'getCompile';
+      const tabId = await pickTab(msg.tabId, preferApplet);
       if (!tabId) {
         return send({ id, ok: false, error: 'NO_FLOW_TAB: Chrome\'da açık bir flow.google.com sekmesi yok.' });
       }
       const rid = `r${++ridSeq}`;
-      inflight.set(rid, { wsId: id });
-      tabs.get(tabId).port.postMessage({ rid, op: msg.bridgeOp, type: msg.type, payload: msg.payload, timeoutMs: msg.timeoutMs, upgrade: msg.upgrade });
+      inflight.set(rid, { wsId: id, tabId });
+      tabs.get(tabId).port.postMessage({
+        rid,
+        op: msg.bridgeOp,
+        type: msg.type,
+        payload: msg.payload,
+        timeoutMs: msg.timeoutMs,
+        upgrade: msg.upgrade,
+      });
       return;
     }
 

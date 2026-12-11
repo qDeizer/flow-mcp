@@ -16,10 +16,10 @@ Katmanlar, alttan üste:
 
 ```
 MCP istemcisi ─stdio─ src/server.js (hub/peer) ─ws:17345─ extension/background.js
-   ─port─ extension/relay.js ─CustomEvent─ extension/main.js (sayfanın MAIN dünyası)
-      ├─ flow-sdk köprüsü: araç (applet) portu, FLOW_* istekleri
-      ├─ kök enjektör kancası: Flow servisleri (kredi, profil, projeler, store, ajan)
-      └─ içerik imzaları: derin katman (2K, düşünme, x2–x4), kütüphane, düzenleme, hatalar
+   ─port─ extension/relay.js ─CustomEvent─ extension/main.js (sayfanın MAIN dünyası, https://flow.google.com/)
+      ├─ kök enjektör kancası: Angular EnvironmentInjector (INJ.env)
+      ├─ bellekte modül yükleyici: Flow'un lazy proje/projeler chunk'larını URL değiştirmeden yükler
+      └─ doğrudan servisler + içerik imzaları: üretim (1K/2K, düşünme, x1–x4, video, metin, katman, SVG), yükleme, medya, kütüphane, düzenleme, ajan, hesap, projeler, hatalar
 ```
 
 <a id="1-hub-ve-eklenti"></a>
@@ -64,32 +64,24 @@ Bütün imzalar `extension/main.js` içindeki `deepInit()` fonksiyonunda tanıml
 
 | Grup / madde | Çapa (aranacak metin) | Ne yakalanır |
 |---|---|---|
-| generation.dispatcher | `{type:"generate_image",inputs:` | Dağıtıcı fonksiyon (`hU`) ve store'un tutulduğu özellik |
-| generation.appletTag | `imageResolution:"1k",references:` … `count:1,submittedAt:new Date` | Araç isteklerini 1K'ya kilitleyen alan (2K için silinir) |
-| generation.thinking | `thinkingLevel:a.` | Düşünme düzeyi alanı |
-| generation.newId | `return{seed:` ve `id:yield` | Yeni medya kimliği üreticisi (x2–x4 için) |
-| store.class | `generate_image` çağrısının ilk argümanı + `this.<özellik>=_.<inject>(_.<Sınıf>)` | Medya store sınıfı |
-| library.tiles | `(b=b.itemId)?(a=a.` ve `case "set_favorited":` … `case "set_parent_collection_id":` | Kart haritası ve `single_tile` alan adları |
+| modules | `path:"projects"`, `path:"project/:projectId"`, `path:"tool/:appletId"` | Modül yükleyici (`_.qo`), lazy modül kimlikleri ve `flow-project-shell` bileşeni (`_.Mw`) |
+| core.tilesSvc / tilesQuery | `queryKey(a){return["PROJECT_TILES",a]}`, `case "create_collection":` | Root `ProjectTilesService` (`_.QN`), `ZM(projectId, mut)` metodu ve `_.$4b` karo sorgusu |
+| core.mediaSvc / urlSigner | `queryKey:["MEDIA",c]`, `options:"d"`, `case 7:switch` | `MediaService` (`_.EK`), `UrlSigner` (`_.YJ`), medya durum/hata/URL yardımcıları (`_.Vt`, `_.eL`, `_.uRb`, `_.Ht`, `_.QM`) |
+| core.projectMetaSvc / imageSvc | `tools/PINHOLE/projects/${c}`, `mutationKey:["UPLOAD_IMAGE"]` | Proje meta servisi (`_.NK`) ve görsel servisi (`_.tN`) |
+| core.newId / toPrompt / toAspectRatio | `return{seed:` + `id:yield`, `type:"text",content:a`, `toUpperCase()` | Kimlik üretici (`_.VI`), istem dönüştürücü (`_.wJ`), oran eşleyici (`_.yS`/`_.gxb`/`_.qL`) |
+| generation | `imageResolution:"1k"`, `type:"generate_image"`, `thinkingLevel:a.`, `videoModelFamilyId`, `"experimentalSettings"` | Doğrudan `generate_image` ve `generate_videos` alan adları (`Pc`, `Ya`, `zp`, `pn`, `wf`, `nf`, `ci`, `pBa`, `Qta`, `Wm`, `E0`, `zla`) |
+| upload | `isHidden:!0`, `type:"upload_image"`, `type:"upload_video"` | Gizli/görünür görsel ve video yükleme alan adları |
+| library.tiles / collOut | `case "set_favorited":` … `case "set_parent_collection_id":`, `"create_collection"` | `single_tile` alan adları ve koleksiyon dönüş alanı |
 | library.kinds / video | `"Tile is not a scene tile"`, `"… character tile"`, `"… video tile"` | Tür denetim fonksiyonları |
-| library.character | `displayName:c.displayName` … `if(c.<x>===2)` | Karakter türü alanı |
-| library.characterRef | `var c=b.oa,d=b.mutation` … `d.mediaId` … `.seed` | `copy_media_into_entity` alanları |
+| library.character / characterRef | `displayName:c.displayName` … `if(c.<x>===2)`, `d.mediaId` … `.seed` | Karakter türü ve `copy_media_into_entity` alanları |
 | library.scene / addScene | `` `projects/${a}` `` + `case "create_scene":` ; `c.position` | Sahne oluşturma ve klip ekleme alanları |
-| edit.upscale | `mutationKey:["UPSAMPLE_IMAGE"]` | İndirme servisi sınıfı ve özellik |
-| edit.upscaleVideo | `mutationKey:["UPSAMPLE_VIDEO"]` | Video yükseltme servisi |
-| edit.trim | `b.mediaId);var d=c.` … `===null?void 0:` | `set_video_trim_seconds` başlangıç ve bitiş alanları |
-| edit.cover | `type:"set_project_thumbnail"` | Proje deposu, medya ve bayrak alanları |
-| edit.frame | `aspectRatio:c.aspectRatio,fileName:c.displayName` | `save_video_frame` alanları |
-| edit.crop | `workflowId:c.workflowId` … `.mf({mediaId:c.` | `crop_image` alanları |
-| account.profile | `queryKey:["USER_PROFILE"]` | Profil servisi (`email()`, `displayName()`) |
-| account.credits | `queryKey:["CREDITS"]` | Kredi servisi (`subscriptionCredits()`, `topUpCredits()`) |
-| projects.create | `mutationKey:["CREATE_PROJECT"]` | Mutasyon kurucusu, sarmalayıcı (`injectMutation`) ve sahibi servis |
-| projects.list | `queryKey:c!==void 0?["PROJECTS",c]` | Liste kurucusu ve sayfa anahtarı |
-| projects.tools | `queryKey:["APPLETS"]` | Araç sorgusu kurucusu ve servis (yalnız proje sayfasında yüklenir) |
-| errors.table | `PUBLIC_ERROR_UNSPECIFIED:0,` | Kod → sayı tablosu |
-| errors.message | `.message}` ile biten `(a,b,c)` fonksiyonu, `source:b` | Flow'un kendi hata mesajı fonksiyonu |
-| errors.extract | `{mediaId:…,workflowId:…,inputs:…,ng:_.X(…)}` | Başarısız medya kaydı ve kod çıkarıcı (ikisi de sarmalanır) |
-| errors.sources | `case "FLOW_GET_LAYERED_SVG":var v=_.` | Görsel ve video mesaj kaynağı |
-| agent | `"CREATION_AGENT_SESSION"`, `sendMessage(Object.assign({},{oa:b,Db:d,Of:` | Ajan servisi, oturum kaydı, içerik kurucuları |
+| edit.upscale / upscaleVideo | `mutationKey:["UPSAMPLE_IMAGE"]`, `mutationKey:["UPSAMPLE_VIDEO"]` | Görsel (`_.UN`, çocuk enjektörle) ve video (`_.RN`, root) yükseltme servisleri |
+| edit.trim / cover / frame / crop | `===null?void 0:`, `type:"set_project_thumbnail"`, `fileName:c.displayName`, `workflowId:c.workflowId` | Video kesme, proje kapağı, kare kaydetme ve kırpma alanları |
+| account.profile / credits | `queryKey:["USER_PROFILE"]`, `queryKey:["CREDITS"]` | Profil (`email()`, `displayName()`, `serviceTier()`) ve kredi servisi |
+| projects.create / list / tools | `mutationKey:["CREATE_PROJECT"]`, `["PROJECTS",c]`, `queryKey:["APPLETS"]` | Proje ve araç sorgu/mutasyon kurucuları |
+| errors.table / message / extract / sources | `PUBLIC_ERROR_UNSPECIFIED:0,`, `.message}`, `ng:_.X(…)`, `FLOW_GET_LAYERED_SVG` | Hata tablosu, Flow'un kendi mesajı, kod çıkarıcı ve mesaj kaynağı |
+| agent | `"CREATION_AGENT_SESSION"`, `sendMessage(Object.assign({},{oa:b,Db:d,Of:` | Ajan servisi (`_.sT`, `flow-project-shell` sağlayıcılarıyla çocuk enjektörden) |
+| extra (text / decompose / svg) | `"flow-applet-view-page"`, `["GENERATE_TEXT"]`, `["DECOMPOSE_IMAGE_LAYERS"]`, `["GENERATE_SVG_LAYERS"]` | Tek kullanımlık çocuk enjektörle mutasyon fonksiyonlarının bellekte çıkarılması (iframe yok) |
 | inject (bkz. §4) | `typeof a==="number"?a:0\|(a.optional&&8)` | Angular `inject` fonksiyonunun adı |
 
 **Bulgu ipuçları:**
@@ -112,13 +104,13 @@ Eklenti `document_start` anında `window.default_AiSandboxAngularFrontend` nesne
 - **Eski yol:** Enjektör hiç yakalanmazsa ilk üretimde dağıtıcıya gelen store'dan da bulunur (`envInjector`).
 
 <a id="5-calisma-alani"></a>
-## 5. Çalışma alanı (proje ve araç)
+## 5. Çalışma alanı (hesap ve varsayılan proje)
 
-- Seçim `~/.flow-mcp/state.json` dosyasında. Bozuk bir seçim bütün üretimleri bozar; dosyayı silmek her şeyi varsayılana döndürür.
-- **`NO_APPLET`:** Araç açılmadı. Flow aracı farklı bir adrese yönlendirebilir (hesabın kendi kopyası, `/u/N/` yolu). `openTool` aynı projedeki herhangi bir aracı kabul eder ve kimliğini kaydeder.
-- **`NO_TOOL`:** Hesapta araç yok.
-- Araç listesi yalnız proje sayfasında yüklenir. Ana sayfadayken `listTools` önce bir proje açar.
-- Köprü hangi sekmeyi kullanır: önce çalışma sekmesi, sonra en son bağlanan araç sekmesi (`pickTab`).
+- Varsayılan hesap ve proje seçimi `~/.flow-mcp/state.json` dosyasında (`authuser`, `projectId`; `toolId` artık kullanılmaz). Dosyayı silmek varsayılana döndürür.
+- MCP yalnız tek bir `https://flow.google.com/` (veya `?authuser=N`) çalışma sekmesi açar; `/project/...` veya `/tool/...` adreslerine yönlendirmez.
+- Tüm proje tabanlı araçlar isteğe bağlı `project_id` parametresi alır; paralel istekler farklı projelerde sekme değiştirmeden aynı anda çalışabilir.
+- Flow'un proje modülü (`path:"project/:projectId"`) ve projeler modülü (`path:"projects"`) bellekte yüklenir (`ensureModules`). Bu rota imzası bozulursa `signatures.modules` başarısız olur.
+- Köprü hangi sekmeyi kullanır: önce çalışma sekmesi, sonra en son bağlanan Flow sekmesi (`pickTab`). `flow_pull_tool_source` / `flow_request` gibi araç odaklı kaçış kapıları gerekirse `/tool/` sekmesini tercih eder.
 
 <a id="6-flow-sdk-protokolu"></a>
 ## 6. flow-sdk protokolü

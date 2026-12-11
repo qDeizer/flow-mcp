@@ -15,7 +15,7 @@ Bütün işler senin Chrome'undaki Google oturumuyla ve Flow aboneliğinle yapı
 | Google Chrome (ya da Chromium tabanlı bir tarayıcı) | Eklenti burada çalışır; Chrome açık olmalı |
 | Node.js 20 veya üstü | `node -v` |
 | git | Güncelleme (`flow_update`) için |
-| Flow'a giriş yapmış bir Google hesabı | En az bir Flow aracı (applet) olan; aracın kopyası hesaba otomatik açılabilir |
+| Flow'a giriş yapmış bir Google hesabı | Araç (applet) kurulu olması gerekmez; MCP doğrudan Flow servislerini kullanır |
 
 ## 1. Kodu indir
 
@@ -74,12 +74,11 @@ Birden çok ajan aynı anda bağlanabilir. İlk açılan sunucu hub olur, sonrak
 
 MCP gerekli Flow sayfasını kendi çalışma sekmesinde açar. Bu sekme simge durumundaki ayrı bir penceredir; senin sekmelerine dokunmaz.
 
-## Hesap, proje ve araç seçimi
+## Hesap ve proje seçimi
 
-- Seçim `~/.flow-mcp/state.json` dosyasında tutulur: `authuser`, `projectId`, `toolId`.
+- Varsayılan seçim `~/.flow-mcp/state.json` dosyasında tutulur: `authuser`, `projectId` (`toolId` gerekmez).
 - **Hesap:** `flow_account accounts` Chrome'da açık hesapları listeler. `flow_account switch {"account": "e-posta" | 1}` ile geçilir. Hesap yoksa `flow_account add` hesap seçicisini görünür bir sekmede açar; şifreyi sen girersin.
-- **Proje:** `flow_projects list`, `create`, `open`. Seçim yoksa en son proje kullanılır; proje hiç yoksa `flow-mcp` adında bir proje oluşturulur.
-- **Araç:** Seçim yoksa hesaptaki ilk araç kullanılır. Listeyi `flow_projects tools` verir.
+- **Proje:** `flow_projects list`, `create`, `open`. `open` yalnız varsayılan projeyi günceller, Chrome'u yönlendirmez. Ayrıca her üretim/kütüphane/ajan/yükleme aracı doğrudan `project_id` parametresi alabilir; böylece farklı projelerde paralel çalışılabilir. Seçim yoksa en son proje kullanılır; proje hiç yoksa `flow-mcp` adında bir proje oluşturulur.
 
 ## Ortam değişkenleri
 
@@ -88,7 +87,7 @@ MCP gerekli Flow sayfasını kendi çalışma sekmesinde açar. Bu sekme simge d
 | `FLOW_MCP_OUT_DIR` | `~/Pictures/flow-mcp` | Çıktıların yazıldığı klasör |
 | `FLOW_MCP_IMAGE_MODEL` | `🍌 Nano Banana 3` | Varsayılan görsel modeli |
 | `FLOW_MCP_PORT` | `17345` | Eklenti ile hub arasındaki yerel port (eklentide de aynı olmalı) |
-| `FLOW_MCP_PROJECT_ID` / `FLOW_MCP_TOOL_ID` | – | `state.json` boşsa kullanılacak proje ve araç |
+| `FLOW_MCP_PROJECT_ID` | – | `state.json` boşsa kullanılacak varsayılan proje |
 
 ## Güncelleme
 
