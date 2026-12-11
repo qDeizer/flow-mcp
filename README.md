@@ -60,7 +60,10 @@ Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
 | `flow_library` | Kütüphane: listele (medya/sahne/karakter/koleksiyon), yeniden adlandır, favori, koleksiyona taşı, çöp/geri al, karakter oluştur ve referans ekle, sahne oluştur ve klip ekle, 2K yükseltme, video kesme, kırpma, kareden görsel, proje kapağı, ham depo işlemi (`raw`) | – |
 | `flow_agent` | Flow'un kendi ajanıyla sohbet; `session_id` ile çok turlu | ajan üretirse ✔ |
 | `flow_reload_extension` | Eklentiyi yeniden yükler, köprülü Flow sekmelerini yeniler (0.2+) | – |
-| `flow_open` | Flow sekmesini bir araç adresine götürür | – |
+| `flow_account` | Açık hesap (e-posta, ad, `authuser`), kalan kredi (abonelik + ek), Chrome'daki hesaplar, hesap değiştirme, hesap ekleme (görünür hesap seçici) | – |
+| `flow_projects` | Projeleri listele (sayfalı), oluştur, aç (sonraki üretimler oraya gider), seçili proje/araç, hesaptaki araçlar | – |
+| `flow_errors` | Flow'un hata kodları ve kendi mesajları; son başarısız üretimler | – |
+| `flow_open` | Bir Flow adresini gizli çalışma sekmesinde açar (genelde gerekmez) | – |
 | `flow_generate_image` | Görsel üretir (Nano Banana 3), dosyaya yazar, mediaId döndürür. `resolution: 2k`, `thinking`, `count` 1–4 derin katmandan | ✔ |
 | `flow_generate_video` | Video üretir (Veo); `count` 1–4 ve 1080p/4k derin katmandan | ✔ |
 | `flow_generate_text` | Gemini ile metin üretir; görsel, video ve ses girdisi alabilir | ? |
@@ -75,6 +78,41 @@ Eklenti `flow.google.com` sayfasında host'un applet portuna bağlanır:
 **Ajan verimliliği:**
 - Görseller sohbete base64 olarak dökülmez; dosyaya yazılır ve yolu döner.
 - Referanslar ya mediaId ya da yerel dosya yolu olabilir; dosyalar gizli olarak yüklenir.
+
+## Çalışma alanı: sabit link yok, sekmen elden gitmez
+
+- MCP kendi **çalışma sekmesini** simge durumundaki ayrı bir pencerede açar. Senin açık Flow sekmelerine gitmez, onları başka adrese götürmez, öne gelmez.
+- Üretim için bir araç (applet) sayfası gerekir. Açık değilse MCP seçili projeyi ve aracı kendisi açar; seçim yoksa en son projeyi ve hesaptaki ilk aracı kullanır, proje hiç yoksa `flow-mcp` adında bir proje oluşturur. Seçim `~/.flow-mcp/state.json` dosyasında tutulur (`authuser`, `projectId`, `toolId`).
+- Proje, araç ve hesap verileri Flow'un kendi servislerinden okunur. Eklenti sayfa yüklenirken Flow'un enjeksiyon fonksiyonuna bir kanca koyar ve kök enjektörü yakalar. Bu yüzden kredi, hesap, projeler ve kütüphane üretim yapmadan çalışır. Kancanın adı da içerik imzasıyla bulunur ve önbelleğe yazılır; tutmazsa eski yol (ilk üretimde yakalama) devreye girer.
+- Proje oluşturma ve listeleme için Flow'un kendi sorgu ve mutasyon kurucuları çalıştırılır; Flow'un sarmalayıcısı bir anlığına "ayarları ver" ile değiştirilir. Böylece enjeksiyon bağlamı gerekmez ve RPC'yi Flow'un kodu yapar.
+
+## Hesap ve kredi
+
+- `info`: e-posta, ad, `authuser` sırası, kredi (`subscription`, `topUp`, `total`). Test: 0. hesap 1012, 1. hesap 50 kredi.
+- `accounts`: Chrome profilinde oturum açık Google hesapları, `authuser` sırasıyla (Google'ın `ListAccounts` uç noktası; eklenti yalnız bu kendi isteğinde `accounts.google.com` origin'i gönderir).
+- `switch`: çalışma sekmesi `?authuser=N` ile o hesaba geçer; proje/araç seçimi sıfırlanır. Senin sekmelerin değişmez. Test: 1. hesaba geçip 0. hesaba dönüldü.
+- `add`: Google hesap seçicisini görünür sekmede açar; giriş bilgilerini kullanıcı girer.
+
+## Hatalar
+
+Flow'un 84 `PUBLIC_ERROR_*` kodu Flow'un kendi Türkçe mesajıyla döner. Başarısız bir üretimde Flow bir "başarısız medya" kaydı oluşturur ve nedeni bu kayıtta tutar; eklenti bu kaydı `mediaId` ile yakalar. Aksi halde Flow'un genel "Hizmet geçici olarak kullanılamıyor" mesajı asıl nedeni gizler.
+
+```
+Hata [plan · PUBLIC_ERROR_MODEL_ACCESS_DENIED] abonelik bu özelliği kapsamıyor: This feature is not available on your current plan.
+{"error": {"code": "...", "category": "plan", "message": "...", "mediaId": "..."}}
+```
+
+| category | Örnek kodlar |
+|---|---|
+| `quota` | `USER_QUOTA_REACHED`, `PER_MODEL_DAILY_QUOTA_REACHED`, `CONCURRENT_LIMIT_REACHED`, `CREDIT_SERVICE_UNAVAILABLE` |
+| `plan` | `MODEL_ACCESS_DENIED` (ör. 4K yükseltme) |
+| `policy` | `SEXUAL`, `IMAGE_OUTPUT_IP_FILTER` (telif), `PROMINENT_PEOPLE_*`, `MINOR*`, `VIOLENCE_FILTER`, `UNSAFE_GENERATION` |
+| `busy` | `HIGH_TRAFFIC`, `MODEL_OVERLOADED`, `USER_REQUESTS_THROTTLED` |
+| `account` | `USER_REGION_DISALLOWED`, `USER_ACKNOWLEDGEMENT_REQUIRED` |
+| `input` | `IMAGE_TOO_LARGE`, `VIDEO_DURATION_TOO_LONG`, `NON_ENGLISH_PROMPT` |
+| `failed` | Flow üretimi başarısız işaretledi ama kod vermedi (ör. olmayan referans) |
+
+Canlı testler: 4K yükseltme → `plan`; olmayan referans → `failed` (`mediaId` ile); telifli karakter istemi Flow tarafından reddedildi (bu, katalog yakalamasından önceki sürümde görüldü). Politika retlerini tetiklemek için bilerek uygunsuz içerik üretilmedi; bu retler aynı "başarısız medya" kaydından, kod dolu olarak gelir.
 
 ## Host'un kabul ettiği istekler
 
@@ -182,6 +220,7 @@ Projedeki görsel, video ya da karakter, yükleme yapmadan kimliğiyle mesaja ek
 
 ## Sınırlar
 
-- Chrome açık olmalı ve bir Flow sekmesinde bir araç açık olmalı. Köprü, o anki son açılan aracın portunu kullanır.
+- Chrome açık olmalı ve eklenti yüklü olmalı. Gerekli Flow sayfasını MCP gizli çalışma penceresinde kendisi açar.
+- Hesapta en az bir Flow aracı (applet) olmalı; üretim isteği bir aracın köprüsünden geçer.
 - Bu, Google'ın resmî bir dış API'si değil. Kendi oturumunla, Flow'un kendi araçlarının kullandığı yol üzerinden yapılan bir otomasyon. Google SDK protokolünü değiştirirse `main.js` güncellenmelidir. Derin katmanın imzaları tutmazsa yalnız 2k/x2–x4/düşünme kaybolur; normal üretim sürer. Protokol sürümlü ve araçlarla geriye uyumlu tutulduğu için bu düşük olasılık.
 - Medya seçici, kamera ve mikrofon gibi kullanıcı etkileşimi isteyen istekler MCP'de anlamlı değil.

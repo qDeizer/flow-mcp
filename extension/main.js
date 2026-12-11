@@ -18,6 +18,91 @@
   const onmessageDesc = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
   const fnToString = Function.prototype.toString;
 
+  // ------------------------------------------------------------ root injector
+  // Flow builds its services through Angular's inject function, assigned on the
+  // shared namespace object while the page loads. Hooking that one property at
+  // document_start lets us see services as they are created and keep the
+  // environment injector, so account, credits, projects and the media store are
+  // reachable on any Flow page without a generation first. The property name is
+  // discovered by content signature (deepInit) and cached; the function is also
+  // shape-checked before it is wrapped. A wrong or stale name only means no
+  // capture: the dispatcher fallback (first generation) still works.
+  const INJ = { name: 'p', env: null, via: null, byToken: new Map() };
+  try { INJ.name = localStorage.getItem('flowMcp.injectName') || 'p'; } catch {}
+  const INJECT_SHAPE = /^function\s*\(a,b\)\s*\{return [\w$]+\(a,[\w$]+\(b\)\)\}$/;
+  const isEnvInjector = (x) => !!x && typeof x === 'object' && typeof x.get === 'function' && x.scopes instanceof Set;
+  function toEnvInjector(x, depth = 0) {
+    if (!x || typeof x !== 'object' || depth > 3) return null;
+    if (isEnvInjector(x)) return x;
+    for (const v of Array.isArray(x) ? x : Object.values(x)) {
+      if (v && typeof v === 'object' && (typeof v.get === 'function' || Array.isArray(v))) {
+        const e = toEnvInjector(v, depth + 1);
+        if (e) return e;
+      }
+    }
+    return null;
+  }
+  function rootOf(env) {
+    let e = env;
+    while (e && !e.scopes.has('root') && isEnvInjector(e.parent)) e = e.parent;
+    return e && e.scopes.has('root') ? e : env;
+  }
+  function captureInjector(r) {
+    if (INJ.env || !r || typeof r !== 'object') return;
+    if (isEnvInjector(r)) { INJ.env = rootOf(r); INJ.via = 'inject'; return; }
+    for (const k of Object.keys(r)) {
+      const v = r[k];
+      if (v && v !== r && typeof v === 'object' && typeof v.get === 'function') {
+        try {
+          if (v.get(r.constructor) === r) { const e = toEnvInjector(v); if (e) { INJ.env = rootOf(e); INJ.via = 'service'; return; } }
+        } catch {}
+      }
+    }
+  }
+  function hookNamespace(obj) {
+    if (!obj || typeof obj !== 'object' || obj.__flowMcpHooked) return;
+    Object.defineProperty(obj, '__flowMcpHooked', { value: true });
+    let cur = obj[INJ.name];
+    try {
+      Object.defineProperty(obj, INJ.name, {
+        configurable: true,
+        enumerable: true,
+        get() { return cur; },
+        set(f) {
+          if (typeof f === 'function' && !f.__flowMcp && INJECT_SHAPE.test(fnToString.call(f))) {
+            const orig = f;
+            cur = function (a, b) {
+              const r = orig.call(this, a, b);
+              if (!INJ.env) captureInjector(r);
+              // First instance per class token: component-scoped services (e.g. the
+              // project media store) are not reachable from the root injector.
+              if (typeof a === 'function' && r && typeof r === 'object' && !INJ.byToken.has(a)) INJ.byToken.set(a, r);
+              return r;
+            };
+            cur.__flowMcp = true;
+          } else cur = f;
+        },
+      });
+    } catch {}
+  }
+  (() => {
+    const NS = 'default_AiSandboxAngularFrontend';
+    if (window[NS]) return hookNamespace(window[NS]);
+    let held;
+    try {
+      Object.defineProperty(window, NS, {
+        configurable: true,
+        enumerable: true,
+        get() { return held; },
+        set(v) {
+          held = v;
+          hookNamespace(v);
+          Object.defineProperty(window, NS, { value: v, writable: true, configurable: true, enumerable: true });
+        },
+      });
+    } catch {}
+  })();
+
   /** @type {{port: MessagePort, handler: Function, at: number, url: string}[]} */
   const hostPorts = [];
   const pending = new Map();
@@ -133,8 +218,9 @@
   }
 
   async function deepInit() {
-    if (deep.state && deep.state.ok) return deep.state;
-    const st = { ok: false, at: Date.now() };
+    // Re-run when the generation module was not loaded yet (e.g. first seen on the home page).
+    if (deep.state && deep.state.ok && (deep.state.gen || Date.now() - deep.state.at < 3000)) return deep.state;
+    const st = { ok: false, gen: false, at: Date.now() };
     deep.state = st;
     try {
       const ns = findNamespace();
@@ -142,13 +228,16 @@
       const src = await loadFlowSource();
       if (!src) throw new Error('Flow kaynağı okunamadı');
       const m1 = src.match(/_\.([\w$]+)\([\w$]+\.[\w$]+,\{type:"generate_image",inputs:/);
-      if (!m1 || typeof ns[m1[1]] !== 'function') throw new Error('dağıtıcı imzası bulunamadı');
+      // The generation dispatcher lives in the project/tool module; the home page
+      // does not load it. Account, credits and projects work without it.
+      st.gen = !!(m1 && typeof ns[m1[1]] === 'function');
+      if (!st.gen) st.genReason = 'dağıtıcı imzası bulunamadı (bu sayfada üretim modülü yüklenmemiş)';
       const m2 = src.match(/imageResolution:"1k",references:[\w$]+,count:1,submittedAt:new Date,destination:[^,]*?:void 0,([\w$]+):/);
       const m3 = src.match(/thinkingLevel:a\.([\w$]+)[,}]/);
       const idName = Object.keys(ns).find((k) => {
         try { const s = fnToString.call(ns[k]); return typeof ns[k] === 'function' && s.includes('return{seed:') && s.includes('id:yield'); } catch { return false; }
       });
-      Object.assign(st, { dispatcher: m1[1], appletKey: m2 && m2[1], thinkKey: m3 && m3[1], idFn: idName || null });
+      Object.assign(st, { dispatcher: m1 ? m1[1] : null, appletKey: m2 && m2[1], thinkKey: m3 && m3[1], idFn: idName || null });
       // Library: tile map accessor and single_tile field names, read from the
       // executor's own switch over "set_favorited" / "set_trashed" / … literals.
       const dfm = src.match(/\(b=b\.itemId\)\?\(a=a\.[\w$]+\.([\w$]+)\(\)\.get\(b\)\)/);
@@ -191,9 +280,49 @@
       if (cr) st.crop = { media: cr[1], rect: cr[2], id: cr[3] };
       if (en) st.entityMedia = { entity: en[1], slot: en[2], a: en[3], b: en[4] };
       if (dfm && em) st.lib ={ df: dfm[1], id: em[1], sub: em[2], fav: em[3], trash: em[4], at: em[5], mode: em[6], coll: em[7] };
-      let base = ns[m1[1]];
-      deep.base = base.__flowMcpBase || base;
-      if (!base.__flowMcp) {
+      let base = st.gen ? ns[m1[1]] : null;
+      if (base) deep.base = base.__flowMcpBase || base;
+      // Inject function name (cached for the next page load's early hook).
+      const ij = src.match(/_\.([\w$]+)=function\(a,b\)\{return ([\w$]+)\(a,([\w$]+)\(b\)\)\};\3=function\(a\)\{return typeof a==="undefined"\|\|typeof a==="number"\?a:0\|\(a\.optional&&8\)/);
+      if (ij) { st.injectName = ij[1]; try { localStorage.setItem('flowMcp.injectName', ij[1]); } catch {} }
+      const INJN = (ij && ij[1]) || 'p';
+      const injectedClass = (prop) => { const m = src.match(new RegExp('this\\.' + prop.replace(/\$/g, '\\$') + '=_\\.' + INJN.replace(/\$/g, '\\$') + '\\(_\\.([\\w$]+)\\)')); return m && typeof ns[m[1]] === 'function' ? ns[m[1]] : null; };
+      const classAround = (marker) => { const i = src.indexOf(marker); if (i < 0) return null; const k = src.lastIndexOf('=class{constructor(){', i); const m = src.slice(Math.max(0, k - 24), k).match(/_\.([\w$]+)$/); return m && typeof ns[m[1]] === 'function' ? ns[m[1]] : null; };
+      // Media store class: the first argument of the generate_image dispatch.
+      const sp = src.match(/_\.[\w$]+\([\w$]+\.([\w$]+),\{type:"generate_image",inputs:/);
+      st.storeClass = sp ? injectedClass(sp[1]) : null;
+      // A service class whose own source carries the marker (class bodies include their constructor).
+      const classWith = (marker) => Object.values(ns).find((v) => { try { if (typeof v !== 'function') return false; const t = fnToString.call(v); return t.startsWith('class') && t.includes(marker); } catch { return false; } }) || classAround(marker);
+      st.creditsClass = classWith('queryKey:["CREDITS"]');
+      st.profileClass = classWith('queryKey:["USER_PROFILE"]');
+      // Projects: Flow's own query/mutation builders, read as plain options.
+      const cp = src.match(/_\.([\w$]+)=function\(a\)\{return _\.([\w$]+)\(\(\)=>\(\{enabled:!0,mutationKey:\["CREATE_PROJECT"\]/);
+      if (cp) {
+        const owner = src.match(new RegExp('this\\.([\\w$]+)=_\\.[\\w$]+\\(_\\.([\\w$]+)\\);[^{}]{0,160}?this\\.[\\w$]+=_\\.' + cp[1].replace(/\$/g, '\\$') + '\\(this\\.\\1\\)'));
+        if (owner && typeof ns[owner[2]] === 'function') st.projects = { create: cp[1], wrapMutation: cp[2], svc: ns[owner[2]] };
+      }
+      const pl = src.match(/_\.([\w$]+)=function\(a,b\)\{return\(\)=>\{var c=b\(\);return\{queryKey:c!==void 0\?\["PROJECTS",c\]:_\.[\w$]+,queryFn:\(\{([\w$]+):d\}\)=>/);
+      if (pl && st.projects) Object.assign(st.projects, { list: pl[1], pageKey: pl[2] });
+      const ap = src.match(/_\.([\w$]+)=function\(a\)\{return _\.([\w$]+)\(\(\)=>\(\{queryKey:\["APPLETS"\],staleTime:[\w.]+,queryFn:/);
+      if (ap) {
+        const owner = src.match(new RegExp('this\\.([\\w$]+)=_\\.[\\w$]+\\(_\\.([\\w$]+)\\);[\\s\\S]{0,600}?this\\.[\\w$]+=_\\.' + ap[1].replace(/\$/g, '\\$') + '\\(this\\.\\1\\)'));
+        if (owner && typeof ns[owner[2]] === 'function') st.applets = { fn: ap[1], wrapQuery: ap[2], svc: ns[owner[2]] };
+      }
+      // Errors: failed-media builder (carries the reason code), code extractor,
+      // code table and Flow's own message function.
+      const fm = src.match(/_\.([\w$]+)\(\{mediaId:[\w$.]+,workflowId:[\w$]+,inputs:[\w$.]+,ng:_\.([\w$]+)\([\w$]+\)\}\)/);
+      const yr = src.match(/_\.([\w$]+)=\{PUBLIC_ERROR_UNSPECIFIED:0,/);
+      const di = src.match(/_\.([\w$]+)=function\(a,b,c\)\{return _\.[\w$]+\(\{[\w$]+:a,source:b,[\w$]+:c\}\)\.message\}/);
+      const srcTok = src.match(/case "FLOW_GEN_IMAGE":case "FLOW_DECOMPOSE_IMAGE_LAYERS":case "FLOW_GENERATE_SVG_LAYERS":case "FLOW_GET_LAYERED_SVG":var v=_\.([\w$]+);break b;case "FLOW_GEN_VIDEO":case "FLOW_GEN_VIDEO_EXPERIMENTAL":v=_\.([\w$]+)/);
+      st.errors = {
+        table: yr && ns[yr[1]] && typeof ns[yr[1]] === 'object' ? ns[yr[1]] : null,
+        message: di && typeof ns[di[1]] === 'function' ? ns[di[1]] : null,
+        extract: fm && typeof ns[fm[2]] === 'function' ? ns[fm[2]] : null,
+        imageSource: srcTok ? ns[srcTok[1]] : undefined,
+        videoSource: srcTok ? ns[srcTok[2]] : undefined,
+      };
+      if (fm) installErrorHooks(ns, fm[1], fm[2]);
+      if (base && !base.__flowMcp) {
         const newId = idName ? ns[idName] : null;
         deep.newId = newId;
         const wrapped = async function (a, b) {
@@ -219,6 +348,201 @@
       st.reason = String(e && e.message ? e.message : e);
     }
     return st;
+  }
+
+  // ------------------------------------------------------------------ errors
+  const errs = { failures: new Map(), recent: [] };
+  function installErrorHooks(ns, failName, extractName) {
+    const fb = ns[failName];
+    if (typeof fb === 'function' && !fb.__flowMcp) {
+      const w = function (a) {
+        try { if (a && a.mediaId) { errs.failures.set(a.mediaId, { code: a.ng || null, at: Date.now() }); if (errs.failures.size > 200) errs.failures.delete(errs.failures.keys().next().value); } } catch {}
+        return fb.apply(this, arguments);
+      };
+      w.__flowMcp = true;
+      ns[failName] = w;
+    }
+    const xr = ns[extractName];
+    if (typeof xr === 'function' && !xr.__flowMcp) {
+      const w = function () {
+        const r = xr.apply(this, arguments);
+        try { if (typeof r === 'string' && r) { errs.recent.push({ code: r, at: Date.now() }); if (errs.recent.length > 50) errs.recent.shift(); } } catch {}
+        return r;
+      };
+      w.__flowMcp = true;
+      ns[extractName] = w;
+    }
+  }
+  const CATEGORY_RULES = [
+    ['quota', /QUOTA|CONCURRENT_LIMIT|CREDIT|PUBLISH_TIME_LIMIT/],
+    ['plan', /MODEL_ACCESS_DENIED|ACCOUNT_INELIGIBLE|ROLE_NOT_GRANTED|ENTERPRISE_NOT_ENABLED|NOT_ALLOWLISTED|IAM_POLICY_DENIED|ADMIN_DISABLED/],
+    ['account', /USER_BANNED|USER_MINOR|REGION_DISALLOWED|ACKNOWLEDGEMENT_REQUIRED/],
+    ['policy', /SEXUAL|MINOR|PROMINENT_PEOPLE|_IP_|IP_FILTER|IP_INPUT|VIOLENCE|DANGER|UNSAFE|REPUTATIONAL|PHOTOREAL|AUDIO_FILTERED|SAFETY_FILTER|UNDERSPECIFIED_ANIMAL/],
+    ['busy', /TRAFFIC|OVERLOADED|THROTTLED|UNUSUAL_ACTIVITY|SERVICE_UNAVAILABLE|APP_UNAVAILABLE|ALREADY_IN_PROGRESS|TIMED_OUT/],
+    ['input', /TOO_LARGE|TOO_SMALL|TOO_LONG|FILE_FORMAT|NON_ENGLISH|UNSUPPORTED|COLLECTION_|HANDLE_|SPEECH_EDIT|VIDEO_EDIT/],
+  ];
+  function explainCode(code, type) {
+    const E = (deep.state && deep.state.errors) || {};
+    const c = String(code || '');
+    const category = (CATEGORY_RULES.find(([, re]) => re.test(c)) || ['other'])[0];
+    let message = null;
+    try {
+      const n = E.table && E.table[c];
+      const source = /VIDEO/.test(type || '') ? E.videoSource : E.imageSource;
+      if (E.message && typeof n === 'number' && n > 0) message = E.message(n, source);
+    } catch {}
+    return { code: c || null, category, message };
+  }
+  function errorCatalog() {
+    const E = (deep.state && deep.state.errors) || {};
+    if (!E.table) return null;
+    return Object.keys(E.table).filter((k) => E.table[k] > 0).map((k) => explainCode(k, 'FLOW_GEN_IMAGE'));
+  }
+  /** Turn a bridge error into a typed one when Flow recorded a reason code for it. */
+  function decorateError(err, type, payload) {
+    const text = String(err && err.message ? err.message : err);
+    if (text.startsWith('FLOW_ERROR ')) return err;
+    let code = null;
+    const mid = payload && payload.mediaId;
+    if (mid && errs.failures.has(mid)) code = errs.failures.get(mid).code;
+    if (!code) { const r = errs.recent.filter((x) => Date.now() - x.at < 8000 && /^PUBLIC_ERROR_/.test(x.code)).pop(); if (r) code = r.code; }
+    if (!code) {
+      // Flow already turned the code into its message: map it back.
+      const cat = errorCatalog() || [];
+      const hit = cat.find((x) => x.message && x.message === text.replace(/^Error:\s*/, ''));
+      if (hit) code = hit.code;
+    }
+    if (!code && mid && errs.failures.has(mid)) return new Error('FLOW_ERROR ' + JSON.stringify({ code: null, category: 'failed', message: 'Flow bu üretimi başarısız olarak işaretledi (neden kodu yok).', mediaId: mid }));
+    if (!code) return err;
+    const ex = explainCode(code, type);
+    if (!ex.message) ex.message = text;
+    if (mid) ex.mediaId = mid;
+    return new Error('FLOW_ERROR ' + JSON.stringify(ex));
+  }
+
+  /** A typed error from an exception thrown by one of Flow's own services. */
+  function typedFrom(e, type, extra) {
+    const E = (deep.state && deep.state.errors) || {};
+    let code = null;
+    try { code = E.extract ? E.extract(e) : null; } catch {}
+    if (!code) return e instanceof Error ? e : new Error(String(e));
+    const ex = Object.assign(explainCode(code, type), extra || {});
+    if (!ex.message) ex.message = String(e && e.message || e);
+    return new Error('FLOW_ERROR ' + JSON.stringify(ex));
+  }
+
+  // ---------------------------------------------------------- services (DI)
+  function envInjector() {
+    if (INJ.env) return INJ.env;
+    const H = deep.holder;
+    if (H) {
+      for (const k of Object.keys(H)) {
+        const v = H[k];
+        try { if (v && typeof v.get === 'function' && v.get(H.constructor) === H) { const e = toEnvInjector(v); if (e) { INJ.env = rootOf(e); INJ.via = 'store'; break; } } } catch {}
+      }
+    }
+    return INJ.env;
+  }
+  async function service(cls, what) {
+    const st = await deepInit();
+    const env = envInjector();
+    if (!env) throw new Error('NO_INJECTOR: Flow servislerine ulaşılamadı; Flow sekmesini yenile (flow_reload_extension) ya da bir üretim yap.');
+    if (!cls) throw new Error('DEEP_UNAVAILABLE: ' + what + ' imzası bulunamadı' + (st.reason ? ' (' + st.reason + ')' : ''));
+    return env.get(cls);
+  }
+  /** Run one of Flow's query/mutation builders and keep its plain options (no injection context needed). */
+  function builderOptions(ns, builder, wrapper, svc, arg) {
+    if (wrapper === '__none__') { const f = ns[builder](svc, arg); return typeof f === 'function' ? f() : f; }
+    const orig = ns[wrapper];
+    ns[wrapper] = (f) => f;
+    try {
+      const f = arg === undefined ? ns[builder](svc) : ns[builder](svc, arg);
+      return typeof f === 'function' ? f() : f;
+    } finally {
+      ns[wrapper] = orig;
+    }
+  }
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  function protoStrings(msg) {
+    const out = [];
+    if (!msg || typeof msg !== 'object') return out;
+    for (let o = Object.getPrototypeOf(msg); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+      for (const k of Object.getOwnPropertyNames(o)) {
+        if (k === 'constructor' || k === 'toString') continue;
+        try { const v = o[k]; if (typeof v === 'function' && v.length === 0) { const x = v.call(msg); if (typeof x === 'string' && x) out.push(x); } } catch {}
+      }
+    }
+    return out;
+  }
+  const protoId = (msg) => {
+    for (const s of protoStrings(msg)) {
+      if (UUID.test(s)) return s;
+      const m = s.match(/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/);
+      if (m) return m[1];
+    }
+    return null;
+  };
+  function protoTitle(msg) {
+    const cand = protoStrings(msg).filter((s) => !UUID.test(s) && !/^https?:/.test(s) && !/^[\w-]+\/[\w-]/.test(s));
+    let ts = '';
+    try { ts = String(msg.toString()); } catch {}
+    return cand.find((s) => ts.startsWith(s)) || cand[0] || '';
+  }
+
+  async function account() {
+    const st = await deepInit();
+    const w = window.WIZ_global_data || {};
+    const out = { email: w.oPEP7c || null, authuser: w.QrtxK != null ? String(w.QrtxK) : null };
+    try {
+      const p = await service(st.profileClass, 'profil');
+      if (p.query && typeof p.query.refetch === 'function' && !p.query.data()) await p.query.refetch();
+      out.email = p.email() || out.email;
+      out.displayName = p.displayName() || null;
+    } catch (e) { out.profileError = String(e.message || e); }
+    try {
+      const c = await service(st.creditsClass, 'kredi');
+      if (c.query && typeof c.query.refetch === 'function') await c.query.refetch();
+      const sub = c.subscriptionCredits(), top = c.topUpCredits();
+      out.credits = { subscription: sub ?? null, topUp: top ?? null, total: (sub || 0) + (top || 0) };
+    } catch (e) { out.creditsError = String(e.message || e); }
+    out.injector = INJ.via;
+    return out;
+  }
+
+  async function projects(action, args = {}) {
+    const st = await deepInit();
+    const ns = findNamespace();
+    const P = st.projects;
+    if (!P) throw new Error('DEEP_UNAVAILABLE: proje imzaları bulunamadı');
+    const svc = await service(P.svc, 'proje servisi');
+    if (action === 'list') {
+      if (!P.list) throw new Error('DEEP_UNAVAILABLE: proje listesi imzası bulunamadı');
+      const opts = builderOptions(ns, P.list, '__none__', svc, () => undefined);
+      const r = await opts.queryFn({ [P.pageKey]: args.page_token || '' });
+      const items = Object.values(r).find(Array.isArray) || [];
+      const next = Object.values(r).find((v) => typeof v === 'string') || null;
+      return {
+        projects: items.map((p) => { let md = null; try { md = p.getMetadata(); } catch {} return { id: protoId(p), title: md ? protoTitle(md) : '' }; }),
+        next_page_token: next,
+      };
+    }
+    if (action === 'create') {
+      const opts = builderOptions(ns, P.create, P.wrapMutation, svc);
+      const title = String(args.title || 'flow-mcp');
+      const created = await opts.mutationFn(title);
+      try { if (opts.onSuccess) opts.onSuccess(created, title); } catch {}
+      return { id: protoId(created), title };
+    }
+    if (action === 'tools') {
+      const A = st.applets;
+      if (!A) throw new Error('DEEP_UNAVAILABLE: araç listesi imzası bulunamadı');
+      const asvc = await service(A.svc, 'araç servisi');
+      const opts = builderOptions(ns, A.fn, A.wrapQuery, asvc);
+      const r = await opts.queryFn({});
+      const list = (r && (r.applets || Object.values(r).find(Array.isArray))) || [];
+      return { tools: list.map((a) => ({ id: protoId(a), name: protoTitle(a) })).filter((t) => t.id) };
+    }
+    throw new Error('unknown projects action ' + action);
   }
 
   function applyUpgrade(st, entry, b, newId) {
@@ -251,7 +575,7 @@
     const st = await deepInit().catch((e) => ({ ok: false, reason: String(e) }));
     if (!kind || !upgrade) return call(type, payload, timeoutMs);
     let entry = null;
-    if (st.ok) {
+    if (st.ok && st.gen) {
       entry = { kind, upgrade, at: Date.now(), applied: null, extraMediaIds: [], extraPromise: null };
       deep.queue.push(entry);
     }
@@ -260,7 +584,7 @@
       if (entry) await entry.extraPromise;
       const report = st.ok
         ? { used: !!entry.applied, applied: entry.applied, extraMediaIds: entry.extraMediaIds }
-        : { used: false, reason: st.reason };
+        : { used: false, reason: st.reason || st.genReason };
       return Object.assign({}, r, { deep: report });
     } finally {
       if (entry) { const i = deep.queue.indexOf(entry); if (i >= 0) deep.queue.splice(i, 1); }
@@ -273,6 +597,7 @@
   async function library(action, args = {}) {
     const st = await deepInit();
     if (!st.ok || !st.lib) throw new Error('DEEP_UNAVAILABLE: ' + (st.reason || 'kütüphane imzaları bulunamadı'));
+    if (!deep.holder && st.storeClass) { deep.holder = INJ.byToken.get(st.storeClass) || null; if (!deep.holder && envInjector()) { try { deep.holder = envInjector().get(st.storeClass); } catch {} } }
     const H = deep.holder, K = st.lib;
     if (!H) throw new Error('NO_STORE: Bu sayfa oturumunda henüz bir üretim yapılmadı; önce bir görsel üret (0 kredi), sonra tekrar dene.');
     const map = H[K.df]();
@@ -362,9 +687,7 @@
       try {
         r = await H[injKey].get(U.cls)[U.prop].mf({ mediaId, Io: io, oa: location.pathname.split('/')[2] });
       } catch (e) {
-        const detail = JSON.stringify(e && (e.status || e.details || e.cause) || '').slice(0, 300);
-        if (/ACCESS_DENIED/.test(detail)) throw new Error(`UPSCALE_DENIED: ${args.resolution || '2k'} yükseltme bu abonelikte kapalı (Flow: MODEL_ACCESS_DENIED).`);
-        throw new Error('UPSCALE: ' + String(e) + ' ' + detail);
+        throw typedFrom(e, 'FLOW_GEN_IMAGE', { mediaId, action: 'upscale ' + (args.resolution || '2k') });
       }
       let b64 = null;
       const w = (x, d) => { if (b64 || d > 8 || x == null) return; if (typeof x === 'string') { if (/^(\/9j\/|iVBOR|UklGR)/.test(x)) b64 = x; return; } if (typeof x === 'object') for (const v of Object.values(x)) if (typeof v !== 'function') w(v, d + 1); };
@@ -392,9 +715,7 @@
           nR: String(Math.floor(Math.random() * 2147483647)),
         });
       } catch (e) {
-        const detail = JSON.stringify(e && (e.status || e.details || e.cause) || '').slice(0, 300);
-        if (/ACCESS_DENIED/.test(detail)) throw new Error(`UPSCALE_DENIED: ${args.resolution || '1080p'} video yükseltme bu abonelikte kapalı.`);
-        throw new Error('UPSCALE_VIDEO: ' + String(e) + ' ' + detail);
+        throw typedFrom(e, 'FLOW_GEN_VIDEO', { mediaId: t.primaryMediaId, action: 'upscale_video ' + (args.resolution || '1080p') });
       }
       const ids = new Set();
       const walk = (x, d) => { if (!x || typeof x !== 'object' || d > 4) return; if (typeof x.getName === 'function') { try { const n = x.getName(); if (n) ids.add(String(n).replace(/^media\//, '')); } catch {} } for (const v of Object.values(x)) if (v && typeof v === 'object') walk(v, d + 1); };
@@ -581,7 +902,7 @@
       return;
     }
     if (op === 'library') {
-      library(msg.type, msg.payload).then((r) => reply(rid, true, r), (err) => reply(rid, false, err));
+      library(msg.type, msg.payload).then((r) => reply(rid, true, r), (err) => reply(rid, false, String(err && err.message).startsWith('FLOW_ERROR ') ? err : typedFrom(err, 'FLOW_GEN_IMAGE')));
       return;
     }
     if (op === 'deepStatus') {
@@ -591,8 +912,24 @@
     if (op === 'call') {
       callWithUpgrade(msg.type, msg.payload, msg.timeoutMs || 300000, msg.upgrade).then(
         (r) => reply(rid, true, r),
-        (err) => reply(rid, false, err),
+        (err) => reply(rid, false, decorateError(err, msg.type, msg.payload)),
       );
+      return;
+    }
+    if (op === 'account') {
+      account().then((r) => reply(rid, true, r), (err) => reply(rid, false, err));
+      return;
+    }
+    if (op === 'projects') {
+      projects(msg.type, msg.payload).then((r) => reply(rid, true, r), (err) => reply(rid, false, typedFrom(err, 'FLOW_GEN_IMAGE')));
+      return;
+    }
+    if (op === 'errors') {
+      deepInit().then(() => reply(rid, true, { catalog: errorCatalog(), recent: errs.recent.slice(-10), failures: [...errs.failures].slice(-10).map(([k, v]) => ({ mediaId: k, ...v })) }), (err) => reply(rid, false, err));
+      return;
+    }
+    if (op === 'explain') {
+      deepInit().then(() => reply(rid, true, explainCode(msg.payload && msg.payload.code, msg.payload && msg.payload.type)), (err) => reply(rid, false, err));
       return;
     }
     reply(rid, false, new Error('unknown op ' + op));

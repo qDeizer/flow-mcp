@@ -38,8 +38,42 @@ async function flowTabs() {
   return list.map((t) => ({ tabId: t.id, url: t.url, active: t.active, bridged: tabs.has(t.id) }));
 }
 
+// Flow work runs in one worker tab of our own, kept in a minimized window so it
+// never takes focus or replaces a tab the user is reading. Remembered across
+// service-worker restarts.
+let workerTabId = null;
+async function loadWorker() {
+  if (workerTabId != null) return workerTabId;
+  try { const { workerTab } = await chrome.storage.local.get('workerTab'); if (workerTab != null) workerTabId = workerTab; } catch {}
+  return workerTabId;
+}
+async function workerAlive() {
+  const id = await loadWorker();
+  if (id == null) return null;
+  try { const t = await chrome.tabs.get(id); return t && /^https:\/\/flow\.google\.com\//.test(t.url || t.pendingUrl || '') ? t : null; } catch { return null; }
+}
+async function openWorker(url, show) {
+  let t = await workerAlive();
+  if (t) {
+    tabs.delete(t.id);
+    t = await chrome.tabs.update(t.id, { url });
+  } else {
+    const w = await chrome.windows.create({ url, focused: !!show, state: show ? 'normal' : 'minimized' });
+    t = w.tabs[0];
+    workerTabId = t.id;
+    await chrome.storage.local.set({ workerTab: t.id }).catch(() => {});
+  }
+  if (show) {
+    await chrome.windows.update(t.windowId, { state: 'normal', focused: true }).catch(() => {});
+    await chrome.tabs.update(t.id, { active: true }).catch(() => {});
+  }
+  return t;
+}
+
 async function pickTab(tabId) {
   if (tabId && tabs.has(tabId)) return tabId;
+  const w = await workerAlive();
+  if (w && tabs.has(w.id)) return w.id;
   const list = await chrome.tabs.query({ url: 'https://flow.google.com/*' });
   // Newest bridge first: an old background tab's applet can go stale and answer
   // every call with "service unavailable".
@@ -76,16 +110,52 @@ async function handle(msg) {
     }
 
     if (op === 'navigate') {
-      const target = msg.tabId || (await pickTab()) || null;
+      // Always the worker tab (never a tab the user opened), unless a tabId is given.
       let tab;
-      if (target) {
-        tabs.delete(target);
-        tab = await chrome.tabs.update(target, { url: msg.url, active: msg.focus !== false });
+      if (msg.tabId) {
+        tabs.delete(msg.tabId);
+        tab = await chrome.tabs.update(msg.tabId, { url: msg.url });
       } else {
-        tab = await chrome.tabs.create({ url: msg.url, active: msg.focus !== false });
+        tab = await openWorker(msg.url, msg.focus === true);
       }
       const ok = await waitForBridge(tab.id, 30000);
-      return send({ id, ok: true, result: { tabId: tab.id, bridged: ok } });
+      return send({ id, ok: true, result: { tabId: tab.id, bridged: ok, worker: tab.id === workerTabId } });
+    }
+
+    // Open a page for the user to act on (e.g. Google's account chooser to add
+    // an account). Visible on purpose; nothing is filled in.
+    if (op === 'openVisible') {
+      if (!/^https:\/\/(flow\.google\.com|accounts\.google\.com)\//.test(msg.url || '')) throw new Error('izin verilmeyen adres');
+      const tab = await chrome.tabs.create({ url: msg.url, active: true });
+      await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      return send({ id, ok: true, result: { tabId: tab.id } });
+    }
+
+    // Google accounts signed in to this Chrome profile, in authuser order.
+    if (op === 'accounts') {
+      const variants = [
+        'https://accounts.google.com/ListAccounts?source=ChromiumAccountReconcilor&json=standard',
+        'https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&json=standard',
+        'https://accounts.google.com/ListAccounts?gpsia=1&source=ogb&mo=1&mn=1&hl=tr',
+      ];
+      let list = [], debug = [];
+      for (const u of variants) {
+        let text = '', status = 0;
+        try { const r = await fetch(u, { method: 'POST', credentials: 'include' }); status = r.status; text = await r.text(); } catch (e) { debug.push({ error: String(e) }); continue; }
+        try {
+          const data = JSON.parse(text.slice(text.indexOf('[')));
+          const rows = Array.isArray(data[1]) ? data[1] : [];
+          list = rows.map((row, i) => ({ authuser: typeof row[7] === 'number' ? row[7] : i, name: row[2] || null, email: row[3] || null, signedIn: row[9] === 1 })).filter((x) => x.email);
+        } catch {}
+        if (list.length) break;
+        debug.push({ status, length: text.length, head: text.slice(0, 80).replace(/[\w.+-]+@[\w.-]+/g, '<email>') });
+      }
+      return send({ id, ok: true, result: { accounts: list, ...(list.length ? {} : { debug }) } });
+    }
+
+    if (op === 'worker') {
+      const t = await workerAlive();
+      return send({ id, ok: true, result: t ? { tabId: t.id, windowId: t.windowId, url: t.url, bridged: tabs.has(t.id) } : null });
     }
 
     if (op === 'bridge') {
@@ -132,6 +202,22 @@ function connect() {
   };
   sock.onerror = () => {};
 }
+
+// Google's account list answers only same-origin POSTs. For this extension's own
+// ListAccounts request (and nothing else) send the accounts.google.com origin.
+(async () => {
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: [1],
+      addRules: [{
+        id: 1,
+        priority: 1,
+        action: { type: 'modifyHeaders', requestHeaders: [{ header: 'origin', operation: 'set', value: 'https://accounts.google.com' }] },
+        condition: { urlFilter: '|https://accounts.google.com/ListAccounts', initiatorDomains: [chrome.runtime.id], resourceTypes: ['xmlhttprequest', 'other'] },
+      }],
+    });
+  } catch {}
+})();
 
 chrome.alarms.create('flow-mcp-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => {
